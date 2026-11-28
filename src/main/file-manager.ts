@@ -1,4 +1,4 @@
-import { ipcMain, dialog, BrowserWindow } from 'electron'
+import { ipcMain, dialog, BrowserWindow, app } from 'electron'
 import { exec } from 'child_process'
 import { promisify } from 'util'
 import fs from 'fs'
@@ -98,7 +98,8 @@ export function initFileManager(mainWindow?: BrowserWindow): void {
       _event,
       cwd: string,
       accountName?: string,
-      taskSummary?: string
+      taskSummary?: string,
+      accountId?: string
     ): Promise<HandoffResult> => {
       const resolved = resolvePath(cwd)
       let gitBranch = ''
@@ -137,7 +138,7 @@ export function initFileManager(mainWindow?: BrowserWindow): void {
       const timestamp = new Date().toISOString()
       const handoffContent = `# Nexus Handoff State
 Captured at: ${timestamp}
-Source Account: ${accountName || 'Primary Agent'}
+Source Account: ${accountName || 'Primary Agent'}${accountId ? ` (ID: ${accountId})` : ''}
 Workspace Directory: ${resolved}
 ${gitBranch ? `Active Branch: ${gitBranch}\n` : ''}
 ## Task Goal
@@ -160,32 +161,42 @@ ${recentCommits ? `## Recent Commits\n\`\`\`\n${recentCommits}\n\`\`\`\n` : ''}
 3. Verify changes with testing/build commands before concluding.
 `
 
-      const nexusDir = path.join(resolved, '.nexus')
-      if (!fs.existsSync(nexusDir)) {
-        try {
-          fs.mkdirSync(nexusDir, { recursive: true })
-        } catch {
-          /* ignore */
-        }
+function sanitizeSafeSegment(raw?: string): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '')
+  if (!cleaned || cleaned === '.' || cleaned === '..') return null
+  return cleaned.slice(0, 80)
+}
+
+      const safeAccountId = sanitizeSafeSegment(accountId)
+      const handoffBaseDir = safeAccountId
+        ? path.join(app.getPath('userData'), 'accounts', safeAccountId, 'handoffs')
+        : path.join(app.getPath('userData'), 'handoffs')
+      const resolvedBase = path.resolve(handoffBaseDir)
+      const userDataRoot = path.resolve(app.getPath('userData'))
+      if (!resolvedBase.startsWith(userDataRoot + path.sep)) {
+        throw new Error('Invalid handoff destination')
       }
 
-      const handoffPath = path.join(nexusDir, 'handoff.md')
+      fs.mkdirSync(resolvedBase, { recursive: true, mode: 0o700 })
+      const handoffPath = path.join(resolvedBase, 'latest.md')
+      const safeTs = timestamp.replace(/[:.]/g, '-')
       let saved = false
       try {
-        fs.writeFileSync(handoffPath, handoffContent, 'utf-8')
+        const tempLatest = `${handoffPath}.tmp.${process.pid}`
+        fs.writeFileSync(tempLatest, handoffContent, { encoding: 'utf-8', mode: 0o600 })
+        fs.chmodSync(tempLatest, 0o600)
+        fs.renameSync(tempLatest, handoffPath)
+        fs.writeFileSync(path.join(resolvedBase, `handoff-${safeTs}.md`), handoffContent, {
+          encoding: 'utf-8',
+          mode: 0o600
+        })
         saved = true
       } catch (err) {
         console.error('Failed to write handoff file:', err)
       }
 
-      // Also write root .handoff.md for easy discovery if permissions allow
-      try {
-        fs.writeFileSync(path.join(resolved, '.handoff.md'), handoffContent, 'utf-8')
-      } catch {
-        /* workspace root may be write-restricted in monorepos or container mounts */
-      }
-
-      const prompt = `Resume task from handoff. Read .nexus/handoff.md and run 'git status' to inspect current disk state. Focus strictly on Next Steps.`
+      const prompt = `Resume task from handoff. Read "${handoffPath}" and run 'git status' to inspect current disk state. Focus strictly on Next Steps.`
 
       return {
         success: saved,

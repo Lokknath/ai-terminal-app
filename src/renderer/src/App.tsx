@@ -16,7 +16,9 @@ import NewPanelModal from './components/NewPanelModal'
 import AttentionNotificationToast from './components/AttentionNotificationToast'
 import StatusBar from './components/StatusBar'
 import DevPortManagerModal from './components/DevPortManagerModal'
-import { ArrowLeft, Move, Terminal, Plus, Bot, Globe, Columns, Sparkles } from 'lucide-react'
+import ClipboardHistoryModal from './components/ClipboardHistoryModal'
+import PaneErrorBoundary from './components/PaneErrorBoundary'
+import { ArrowLeft, Terminal, Plus, Bot, Globe, Columns, Sparkles } from 'lucide-react'
 import { getAccountEnv, getProviderCliCommand } from './types'
 import 'react-grid-layout/css/styles.css'
 import 'react-resizable/css/styles.css'
@@ -40,7 +42,12 @@ export interface GridPane {
 const initialLayoutItem: LayoutItem = { i: 'term-1', x: 0, y: 0, w: 12, h: 8, minW: 2, minH: 2 }
 const workspaceKey = 'nexus-workspace-v1'
 
-function readWorkspace(): { panes: GridPane[]; layouts: ResponsiveLayouts; dockedIds: string[] } {
+function readWorkspace(): {
+  panes: GridPane[]
+  layouts: ResponsiveLayouts
+  dockedIds: string[]
+  updatedAt: number
+} {
   const fallback = {
     panes: [
       { id: 'term-1', type: 'terminal' as const, name: 'Main-1', cwd: '~', providerId: 'local' }
@@ -52,7 +59,8 @@ function readWorkspace(): { panes: GridPane[]; layouts: ResponsiveLayouts; docke
       xs: [initialLayoutItem],
       xxs: [initialLayoutItem]
     },
-    dockedIds: [] as string[]
+    dockedIds: [] as string[],
+    updatedAt: 0
   }
   try {
     const raw = localStorage.getItem(workspaceKey)
@@ -61,6 +69,7 @@ function readWorkspace(): { panes: GridPane[]; layouts: ResponsiveLayouts; docke
       panes?: GridPane[]
       layouts?: ResponsiveLayouts
       dockedIds?: string[]
+      updatedAt?: number
     }
     if (!Array.isArray(saved.panes)) return fallback
     const ids = new Set<string>()
@@ -102,7 +111,12 @@ function readWorkspace(): { panes: GridPane[]; layouts: ResponsiveLayouts; docke
           minW: 2,
           minH: 2
         }))
-    return { panes, dockedIds, layouts: { lg: items, md: items, sm: items, xs: items, xxs: items } }
+    return {
+      panes,
+      dockedIds,
+      layouts: { lg: items, md: items, sm: items, xs: items, xxs: items },
+      updatedAt: typeof saved.updatedAt === 'number' ? saved.updatedAt : 0
+    }
   } catch {
     return fallback
   }
@@ -403,6 +417,7 @@ function AppShell(): JSX.Element {
   >(null)
   const [showNewModal, setShowNewModal] = useState(false)
   const [showPortManager, setShowPortManager] = useState(false)
+  const [showClipboardHistory, setShowClipboardHistory] = useState(false)
   const [justCycledId, setJustCycledId] = useState<string | null>(null)
   const lastCmdWRef = useRef<{ id: string; time: number } | null>(null)
   const sidebarOpenRef = useRef(state.sidebarOpen)
@@ -415,6 +430,12 @@ function AppShell(): JSX.Element {
     const handler = (): void => setShowPortManager(true)
     window.addEventListener('nexus-open-port-manager', handler)
     return () => window.removeEventListener('nexus-open-port-manager', handler)
+  }, [])
+
+  useEffect(() => {
+    const handler = (): void => setShowClipboardHistory(true)
+    window.addEventListener('nexus-open-clipboard-history', handler)
+    return () => window.removeEventListener('nexus-open-clipboard-history', handler)
   }, [])
 
   useEffect(() => {
@@ -463,6 +484,7 @@ function AppShell(): JSX.Element {
   const hasActiveModal =
     showNewModal ||
     showPortManager ||
+    showClipboardHistory ||
     state.showPalette ||
     state.showSettings ||
     state.folderExplorer.open
@@ -490,7 +512,8 @@ function AppShell(): JSX.Element {
           layouts,
           dockedIds: state.dockedSessionIds,
           activeSessionId: state.activeSessionId,
-          viewMode: state.viewMode
+          viewMode: state.viewMode,
+          updatedAt: Date.now()
         }
         localStorage.setItem(workspaceKey, JSON.stringify(payload))
         void window.api.saveWorkspaceSession(payload)
@@ -501,40 +524,45 @@ function AppShell(): JSX.Element {
     return () => clearTimeout(timer)
   }, [panes, layouts, state.dockedSessionIds, state.activeSessionId, state.viewMode])
 
-  // Fallback to disk session if localStorage is empty on system restart
+  // Reconcile disk workspace session when localStorage is absent or older (e.g. dev vs packaged builds)
   useEffect(() => {
     try {
-      if (!localStorage.getItem(workspaceKey)) {
-        window.api.loadWorkspaceSession().then((rawDiskSession: unknown) => {
+      const hasLocal = Boolean(localStorage.getItem(workspaceKey))
+      window.api
+        .loadWorkspaceSession()
+        .then((rawDiskSession: unknown) => {
           const diskSession = rawDiskSession as {
             panes?: GridPane[]
             layouts?: ResponsiveLayouts
             dockedIds?: string[]
+            updatedAt?: number
           } | null
-          if (diskSession && Array.isArray(diskSession.panes) && diskSession.panes.length > 0) {
+          if (!diskSession || !Array.isArray(diskSession.panes) || diskSession.panes.length === 0) {
+            return
+          }
+          const diskUpdatedAt = typeof diskSession.updatedAt === 'number' ? diskSession.updatedAt : 0
+          if (!hasLocal || (diskUpdatedAt > 0 && diskUpdatedAt > savedWorkspace.updatedAt)) {
             setPanes(diskSession.panes)
             if (diskSession.layouts) setLayouts(diskSession.layouts)
-            if (diskSession.dockedIds) {
-              dispatch({
-                type: 'RESTORE_SESSIONS',
-                terminals: diskSession.panes.map((p) => ({
-                  id: p.id,
-                  name: p.name,
-                  cwd: p.cwd || '~',
-                  command: p.command,
-                  providerId: p.providerId || (p.type === 'webchat' ? 'web' : 'local'),
-                  accountId: p.accountId
-                })),
-                dockedIds: diskSession.dockedIds
-              })
-            }
+            dispatch({
+              type: 'RESTORE_SESSIONS',
+              terminals: diskSession.panes.map((p) => ({
+                id: p.id,
+                name: p.name,
+                cwd: p.cwd || '~',
+                command: p.command,
+                providerId: p.providerId || (p.type === 'webchat' ? 'web' : 'local'),
+                accountId: p.accountId
+              })),
+              dockedIds: diskSession.dockedIds || []
+            })
           }
         })
-      }
+        .catch(() => {})
     } catch {
       /* ignore */
     }
-  }, [dispatch])
+  }, [dispatch, savedWorkspace.updatedAt])
 
   // Listen to external OAuth redirects caught by loopback server or custom protocols
   useEffect(() => {
@@ -632,34 +660,21 @@ function AppShell(): JSX.Element {
     }
   }, [dispatch])
 
-  // Sync Keep-Awake status on mount
-  useEffect(() => {
-    let active = true
-    window.api
-      .getKeepAwakeStatus()
-      .then((activeStatus) => {
-        if (active) dispatch({ type: 'SET_KEEP_AWAKE', enabled: activeStatus })
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [dispatch])
+  // Sync effective Caffeine / Run-When-Away power assertion:
+  // Active only when the user explicitly toggles global Keep-Awake ON, OR while a terminal
+  // with per-session Run-When-Away enabled is actively working or waiting. Never auto-enables globally.
+  const hasScopedPreventSleep = state.terminals.some(
+    (t) =>
+      t.preventSleep && (t.agentState?.status === 'working' || t.agentState?.status === 'waiting')
+  )
+  const shouldPreventSleep = state.keepAwake || hasScopedPreventSleep
+  const lastPowerAssertionRef = useRef<boolean | null>(null)
 
-  // Run-When-Away: Auto-prevent system sleep when any agent in the swarm is working or waiting
   useEffect(() => {
-    const hasWorkingAgent = state.terminals.some(
-      (t) => t.agentState?.status === 'working' || t.agentState?.status === 'waiting'
-    )
-    if (hasWorkingAgent && !state.keepAwake) {
-      window.api
-        .setKeepAwake(true)
-        .then((active) => {
-          dispatch({ type: 'SET_KEEP_AWAKE', enabled: active })
-        })
-        .catch(() => {})
-    }
-  }, [state.terminals, state.keepAwake, dispatch])
+    if (lastPowerAssertionRef.current === shouldPreventSleep) return
+    lastPowerAssertionRef.current = shouldPreventSleep
+    void window.api.setKeepAwake(shouldPreventSleep).catch(() => {})
+  }, [shouldPreventSleep])
 
   const rebalanceGridLayout = useCallback((layout: Layout): LayoutItem[] => {
     if (!layout || layout.length <= 1) {
@@ -932,25 +947,58 @@ function AppShell(): JSX.Element {
     (_sourceId: string, targetId: string, message: string) => {
       const trimmed = message.trim()
       if (!trimmed) return false
-      const targetPane = panes.find((p) => p.id === targetId)
-      if (!targetPane) return false
+      const targetExists =
+        state.terminals.some((t) => t.id === targetId) || panes.some((p) => p.id === targetId)
+      if (!targetExists) return false
 
       const formattedInput = trimmed.endsWith('\r') ? trimmed : `${trimmed}\r`
       window.electron.ipcRenderer.send('pty-write', targetId, formattedInput)
       return true
     },
-    [panes]
+    [panes, state.terminals]
+  )
+
+  const resolveWebAccountByHint = useCallback(
+    (targetUrl?: string, targetTitle?: string, explicitAccountId?: string) => {
+      if (explicitAccountId) {
+        const byId = state.aiAccounts.find((a) => a.id === explicitAccountId)
+        if (byId) return byId
+      }
+      const u = (targetUrl || '').toLowerCase()
+      const t = (targetTitle || '').toLowerCase()
+      const prov =
+        u.includes('claude') || t.includes('claude')
+          ? 'claude'
+          : u.includes('chatgpt') || u.includes('openai') || t.includes('chatgpt')
+            ? 'chatgpt'
+            : u.includes('gemini') || t.includes('gemini')
+              ? 'gemini'
+              : undefined
+      if (!prov) return undefined
+      return (
+        state.aiAccounts.find((a) => a.providerId === prov && a.isDefault) ||
+        state.aiAccounts.find((a) => a.providerId === prov)
+      )
+    },
+    [state.aiAccounts]
   )
 
   const addWebChat = useCallback(
-    (url: string, title: string, partition?: string) => {
+    (url: string, title: string, partition?: string, accountId?: string) => {
+      const matchedAcc = partition
+        ? (accountId ? state.aiAccounts.find((a) => a.id === accountId) : undefined) ||
+          state.aiAccounts.find((a) => a.partition === partition)
+        : resolveWebAccountByHint(url, title, accountId)
+      const resolvedPartition = partition || matchedAcc?.partition || 'persist:webchat'
+      const resolvedAccountId = accountId || matchedAcc?.id
       const newId = `web-${crypto.randomUUID()}`
       const newPane: GridPane = {
         id: newId,
         type: 'webchat',
         name: title,
         url,
-        partition
+        partition: resolvedPartition,
+        accountId: resolvedAccountId
       }
       setPanes((prev) => {
         const nextPanes = [...prev, newPane]
@@ -965,7 +1013,7 @@ function AppShell(): JSX.Element {
       dispatch({ type: 'SET_MODE', mode: 'code' })
       dispatch({ type: 'SET_ACTIVE_SESSION', id: newId })
     },
-    [dispatch, computeLayoutForPanes]
+    [dispatch, computeLayoutForPanes, state.aiAccounts, resolveWebAccountByHint]
   )
 
 
@@ -1114,6 +1162,13 @@ function AppShell(): JSX.Element {
           dispatch({ type: 'SET_ACTIVE_SESSION', id: nextId })
           return
         }
+      }
+
+      // ⌘⇧V or Ctrl+Shift+V: Toggle Clipboard History
+      if (e.shiftKey && e.key.toLowerCase() === 'v' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault()
+        setShowClipboardHistory((prev) => !prev)
+        return
       }
 
       // ⌘1 - ⌘6: Switch Workspace Modes (aligned with HeaderBar)
@@ -1265,13 +1320,32 @@ function AppShell(): JSX.Element {
           : targetTitle || 'Brave Browser'
       const url = targetUrl || (type === 'webchat' ? 'https://search.brave.com' : undefined)
 
+      const matchedTermAcc =
+        type === 'terminal' && targetAccountId
+          ? state.aiAccounts.find((a) => a.id === targetAccountId)
+          : undefined
       let resolvedEnv: Record<string, string> | undefined = targetEnv
-      if (type === 'terminal' && targetAccountId && !resolvedEnv) {
-        const acc = state.aiAccounts.find((a) => a.id === targetAccountId)
-        if (acc) {
-          resolvedEnv = getAccountEnv(acc)
-        }
+      if (matchedTermAcc && !resolvedEnv) {
+        resolvedEnv = getAccountEnv(matchedTermAcc)
       }
+
+      const matchedWebAcc =
+        type === 'webchat'
+          ? targetPartition
+            ? (targetAccountId
+                ? state.aiAccounts.find((a) => a.id === targetAccountId)
+                : undefined) || state.aiAccounts.find((a) => a.partition === targetPartition)
+            : resolveWebAccountByHint(url, newName, targetAccountId)
+          : undefined
+
+      const resolvedPartition =
+        type === 'webchat' ? targetPartition || matchedWebAcc?.partition || 'persist:webchat' : undefined
+      const resolvedAccountId =
+        type === 'webchat' ? targetAccountId || matchedWebAcc?.id : targetAccountId
+      const resolvedProviderId =
+        type === 'terminal'
+          ? matchedTermAcc?.providerId || (targetAccountId ? 'account' : 'local')
+          : 'web'
 
       const newPane: GridPane = {
         id: newId,
@@ -1279,8 +1353,9 @@ function AppShell(): JSX.Element {
         name: newName,
         cwd: '~',
         url,
-        partition: targetPartition || (type === 'webchat' ? 'persist:webchat' : undefined),
-        accountId: targetAccountId,
+        partition: resolvedPartition,
+        providerId: type === 'terminal' ? resolvedProviderId : undefined,
+        accountId: resolvedAccountId,
         env: resolvedEnv
       }
 
@@ -1291,8 +1366,8 @@ function AppShell(): JSX.Element {
           id: newId,
           name: newName,
           cwd: type === 'terminal' ? '~' : 'https://',
-          providerId: type === 'terminal' ? (targetAccountId ? 'account' : 'local') : 'web',
-          accountId: targetAccountId,
+          providerId: resolvedProviderId,
+          accountId: resolvedAccountId,
           env: resolvedEnv
         }
       })
@@ -1364,17 +1439,24 @@ function AppShell(): JSX.Element {
 
         if (type === 'code-chat') {
           if (webCount === 0) {
+            const claudeAcc = resolveWebAccountByHint('https://claude.ai', 'Claude.ai')
             const webId = `web-${crypto.randomUUID()}`
             currentPanes.push({
               id: webId,
               type: 'webchat',
-              name: 'Claude.ai',
-              url: 'https://claude.ai',
-              partition: 'persist:webchat'
+              name: claudeAcc?.name || 'Claude.ai',
+              url: claudeAcc?.url || 'https://claude.ai',
+              partition: claudeAcc?.partition || 'persist:webchat',
+              accountId: claudeAcc?.id
             })
             dispatch({
               type: 'ADD_TERMINAL',
-              terminal: { id: webId, name: 'Claude.ai', cwd: 'https://', providerId: 'web' }
+              terminal: {
+                id: webId,
+                name: claudeAcc?.name || 'Claude.ai',
+                cwd: 'https://',
+                providerId: 'web'
+              }
             })
             panesModified = true
           }
@@ -1425,6 +1507,7 @@ function AppShell(): JSX.Element {
             const bId = `web-${crypto.randomUUID()}`
             const cId = `web-${crypto.randomUUID()}`
             if (webCount === 0) {
+              const chatgptAcc = resolveWebAccountByHint('https://chatgpt.com', 'ChatGPT')
               currentPanes.push({
                 id: bId,
                 type: 'webchat',
@@ -1435,9 +1518,10 @@ function AppShell(): JSX.Element {
               currentPanes.push({
                 id: cId,
                 type: 'webchat',
-                name: 'ChatGPT',
-                url: 'https://chatgpt.com',
-                partition: 'persist:webchat'
+                name: chatgptAcc?.name || 'ChatGPT',
+                url: chatgptAcc?.url || 'https://chatgpt.com',
+                partition: chatgptAcc?.partition || 'persist:webchat',
+                accountId: chatgptAcc?.id
               })
               dispatch({
                 type: 'ADD_TERMINAL',
@@ -1445,7 +1529,12 @@ function AppShell(): JSX.Element {
               })
               dispatch({
                 type: 'ADD_TERMINAL',
-                terminal: { id: cId, name: 'ChatGPT', cwd: 'https://', providerId: 'web' }
+                terminal: {
+                  id: cId,
+                  name: chatgptAcc?.name || 'ChatGPT',
+                  cwd: 'https://',
+                  providerId: 'web'
+                }
               })
             } else {
               currentPanes.push({
@@ -1493,6 +1582,7 @@ function AppShell(): JSX.Element {
             const bId = `web-${crypto.randomUUID()}`
             const cId = `web-${crypto.randomUUID()}`
             if (webCount === 0) {
+              const claudeAcc = resolveWebAccountByHint('https://claude.ai', 'Claude.ai')
               currentPanes.push({
                 id: bId,
                 type: 'webchat',
@@ -1503,9 +1593,10 @@ function AppShell(): JSX.Element {
               currentPanes.push({
                 id: cId,
                 type: 'webchat',
-                name: 'Claude.ai',
-                url: 'https://claude.ai',
-                partition: 'persist:webchat'
+                name: claudeAcc?.name || 'Claude.ai',
+                url: claudeAcc?.url || 'https://claude.ai',
+                partition: claudeAcc?.partition || 'persist:webchat',
+                accountId: claudeAcc?.id
               })
               dispatch({
                 type: 'ADD_TERMINAL',
@@ -1513,7 +1604,12 @@ function AppShell(): JSX.Element {
               })
               dispatch({
                 type: 'ADD_TERMINAL',
-                terminal: { id: cId, name: 'Claude.ai', cwd: 'https://', providerId: 'web' }
+                terminal: {
+                  id: cId,
+                  name: claudeAcc?.name || 'Claude.ai',
+                  cwd: 'https://',
+                  providerId: 'web'
+                }
               })
             } else {
               currentPanes.push({
@@ -1558,17 +1654,24 @@ function AppShell(): JSX.Element {
             panesModified = true
           }
           if (!hasOtherChat) {
+            const claudeAcc = resolveWebAccountByHint('https://claude.ai', 'Claude.ai')
             const cId = `web-${crypto.randomUUID()}`
             currentPanes.push({
               id: cId,
               type: 'webchat',
-              name: 'Claude.ai',
-              url: 'https://claude.ai',
-              partition: 'persist:webchat'
+              name: claudeAcc?.name || 'Claude.ai',
+              url: claudeAcc?.url || 'https://claude.ai',
+              partition: claudeAcc?.partition || 'persist:webchat',
+              accountId: claudeAcc?.id
             })
             dispatch({
               type: 'ADD_TERMINAL',
-              terminal: { id: cId, name: 'Claude.ai', cwd: 'https://', providerId: 'web' }
+              terminal: {
+                id: cId,
+                name: claudeAcc?.name || 'Claude.ai',
+                cwd: 'https://',
+                providerId: 'web'
+              }
             })
             panesModified = true
           }
@@ -1602,7 +1705,7 @@ function AppShell(): JSX.Element {
       }
       setLayouts(allLayouts)
     },
-    [panes, state.dockedSessionIds, dispatch]
+    [panes, state.dockedSessionIds, dispatch, resolveWebAccountByHint]
   )
 
   const duplicateWebChat = useCallback(
@@ -1618,7 +1721,8 @@ function AppShell(): JSX.Element {
       addWebChat(
         sourcePane.url || 'https://claude.ai',
         newName,
-        sourcePane.partition || 'persist:webchat'
+        sourcePane.partition || 'persist:webchat',
+        sourcePane.accountId
       )
     },
     [panes, addWebChat]
@@ -1645,18 +1749,22 @@ function AppShell(): JSX.Element {
       }
       let webPane = currentPanes.find((p) => p.type === 'webchat')
       if (!webPane) {
+        const matchedWebAcc = resolveWebAccountByHint(webUrl, webTitle)
         const webId = `web-${crypto.randomUUID()}`
+        const resolvedUrl = webUrl || matchedWebAcc?.url || 'https://claude.ai'
+        const resolvedTitle = webTitle || matchedWebAcc?.name || 'Claude.ai'
         webPane = {
           id: webId,
           type: 'webchat',
-          name: webTitle,
-          url: webUrl,
-          partition: 'persist:webchat'
+          name: resolvedTitle,
+          url: resolvedUrl,
+          partition: matchedWebAcc?.partition || 'persist:webchat',
+          accountId: matchedWebAcc?.id
         }
         currentPanes.push(webPane)
         dispatch({
           type: 'ADD_TERMINAL',
-          terminal: { id: webId, name: webTitle, cwd: 'https://', providerId: 'web' }
+          terminal: { id: webId, name: resolvedTitle, cwd: 'https://', providerId: 'web' }
         })
       }
       setPanes(currentPanes)
@@ -1691,7 +1799,7 @@ function AppShell(): JSX.Element {
       }
       setLayouts(all)
     },
-    [panes, dispatch]
+    [panes, dispatch, resolveWebAccountByHint]
   )
 
   const applyFocusSplitLayout = useCallback(
@@ -1777,10 +1885,11 @@ function AppShell(): JSX.Element {
         onHoverLayout={setHoveredLayout}
         onNewTerminal={() => addTerminal('~')}
         onOpenTerminalWithAccount={(acc, targetCwd) => {
-          const cmd = getProviderCliCommand(acc.providerId)
+          const cmd = getProviderCliCommand(acc.providerId, acc)
+          const label = cmd ? `${acc.name} (${cmd})` : acc.name
           addTerminal(
             targetCwd || '~',
-            `${acc.name} (${cmd})`,
+            label,
             cmd,
             acc.providerId,
             acc.id,
@@ -1788,14 +1897,15 @@ function AppShell(): JSX.Element {
           )
         }}
         onOpenFolderPickerForAccount={(acc) => {
-          const cmd = getProviderCliCommand(acc.providerId)
+          const cmd = getProviderCliCommand(acc.providerId, acc)
+          const label = cmd ? `${acc.name} (${cmd})` : acc.name
           dispatch({
             type: 'OPEN_FOLDER_EXPLORER',
-            title: `Select Working Directory for ${acc.name} (${cmd})`,
+            title: `Select Working Directory for ${label}`,
             onSelect: (folder) =>
               addTerminal(
                 folder,
-                `${acc.name} (${cmd})`,
+                label,
                 cmd,
                 acc.providerId,
                 acc.id,
@@ -1810,7 +1920,9 @@ function AppShell(): JSX.Element {
             onSelect: (folder) => addTerminal(folder)
           })
         }}
-        onOpenWebChat={(url, title) => addWebChat(url, title)}
+        onOpenWebChat={(url, title, partition, accountId) =>
+          addWebChat(url, title, partition, accountId)
+        }
         onToggleFocusSplit={() => {
           if (state.viewMode === 'split') {
             dispatch({ type: 'SET_VIEW_MODE', viewMode: 'grid' })
@@ -1820,6 +1932,7 @@ function AppShell(): JSX.Element {
           }
         }}
         onOpenNewModal={() => setShowNewModal(true)}
+        onOpenClipboardHistory={() => setShowClipboardHistory(true)}
       />
       {appError && (
         <div className="app-feedback" role="alert">
@@ -1839,10 +1952,11 @@ function AppShell(): JSX.Element {
             onCloseSession={removePane}
             onRenameSession={renameTerminalSession}
             onOpenTerminalWithAccount={(acc, targetCwd) => {
-              const cmd = getProviderCliCommand(acc.providerId)
+              const cmd = getProviderCliCommand(acc.providerId, acc)
+              const label = cmd ? `${acc.name} (${cmd})` : acc.name
               addTerminal(
                 targetCwd || '~',
-                `${acc.name} (${cmd})`,
+                label,
                 cmd,
                 acc.providerId,
                 acc.id,
@@ -1850,14 +1964,15 @@ function AppShell(): JSX.Element {
               )
             }}
             onOpenFolderPickerForAccount={(acc) => {
-              const cmd = getProviderCliCommand(acc.providerId)
+              const cmd = getProviderCliCommand(acc.providerId, acc)
+              const label = cmd ? `${acc.name} (${cmd})` : acc.name
               dispatch({
                 type: 'OPEN_FOLDER_EXPLORER',
-                title: `Select Folder for ${acc.name} (${cmd})`,
+                title: `Select Folder for ${label}`,
                 onSelect: (folder) =>
                   addTerminal(
                     folder,
-                    `${acc.name} (${cmd})`,
+                    label,
                     cmd,
                     acc.providerId,
                     acc.id,
@@ -1873,7 +1988,7 @@ function AppShell(): JSX.Element {
               })
             }}
             onOpenAccount={(account) => {
-              addWebChat(account.url, account.name, account.partition)
+              addWebChat(account.url, account.name, account.partition, account.id)
             }}
           />
         )}
@@ -2142,471 +2257,80 @@ function AppShell(): JSX.Element {
 
               {/* Grid Layout View Mode with Interactive Drag Guidance and Hover Blueprint */}
               <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' }}>
-                {/* Floating Drag HUD with Live Reactive Snap Options */}
-                {isDragging && (
+                {/* 12-Column Architectural Guidelines Canvas (illuminates during drag) */}
+                <div className={`workspace-column-guidelines ${isDragging ? 'is-dragging' : ''}`}>
+                  {Array.from({ length: 12 }).map((_, c) => (
+                    <div key={c} className="workspace-column-track" />
+                  ))}
+                </div>
+
+                {/* Refined Perimeter Edge Snap Indicator (Sleek edge accent, no full-screen takeover) */}
+                {isDragging && activeDropZone && (
                   <div
                     style={{
                       position: 'absolute',
-                      top: '12px',
-                      left: '50%',
-                      transform: 'translateX(-50%)',
-                      zIndex: 1000,
-                      backgroundColor: 'rgba(16, 16, 24, 0.96)',
-                      backdropFilter: 'blur(16px)',
-                      border: '1px solid rgba(117, 157, 255, 0.45)',
-                      boxShadow:
-                        '0 12px 40px rgba(0, 0, 0, 0.8), 0 0 30px rgba(117, 157, 255, 0.3)',
-                      borderRadius: '12px',
-                      padding: '8px 18px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '12px',
-                      maxWidth: '94%'
-                    }}
-                  >
-                    <div
-                      style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}
-                    >
-                      <Move size={15} color="#8baeff" />
-                      <span style={{ fontSize: '13px', fontWeight: 600, color: '#fff' }}>
-                        Moving:{' '}
-                        <span style={{ color: '#8baeff' }}>
-                          {panes.find((p) => p.id === draggedPaneId)?.name || 'Terminal'}
-                        </span>
-                      </span>
-                    </div>
-
-                    <div
-                      style={{
-                        width: '1px',
-                        height: '20px',
-                        backgroundColor: 'rgba(255,255,255,0.15)',
-                        flexShrink: 0
-                      }}
-                    />
-
-                    <span
-                      style={{
-                        fontSize: '11.5px',
-                        color: activeDropZone ? '#8baeff' : '#aaa',
-                        fontWeight: 600,
-                        flexShrink: 0,
-                        transition: 'color 0.15s'
-                      }}
-                    >
-                      {activeDropZone
-                        ? `Target: ${activeDropZone.toUpperCase()} (Release to snap)`
-                        : 'Drop on edge or choose snap:'}
-                    </span>
-
-                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                      {[
-                        {
-                          id: 'left' as const,
-                          label: '◧ Left 50%',
-                          action: () => draggedPaneId && snapDraggedPane(draggedPaneId, 'left')
-                        },
-                        {
-                          id: 'right' as const,
-                          label: '◨ Right 50%',
-                          action: () => draggedPaneId && snapDraggedPane(draggedPaneId, 'right')
-                        },
-                        {
-                          id: 'top' as const,
-                          label: '⬒ Top 50%',
-                          action: () => draggedPaneId && snapDraggedPane(draggedPaneId, 'top')
-                        },
-                        {
-                          id: 'bottom' as const,
-                          label: '⬓ Bottom 50%',
-                          action: () => draggedPaneId && snapDraggedPane(draggedPaneId, 'bottom')
-                        },
-                        {
-                          id: 'full' as const,
-                          label: '⤢ Full Screen',
-                          action: () => {
-                            if (draggedPaneId) {
-                              dispatch({ type: 'SET_MODE', mode: 'code' })
-                              dispatch({ type: 'UNDOCK_SESSION', id: draggedPaneId })
-                              dispatch({ type: 'SET_ACTIVE_SESSION', id: draggedPaneId })
-                              dispatch({ type: 'SET_VIEW_MODE', viewMode: 'full' })
-                            }
+                      ...(activeDropZone === 'left'
+                        ? {
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: '4px',
+                            backgroundColor: '#8baeff',
+                            boxShadow: '0 0 20px #8baeff'
                           }
-                        },
-                        {
-                          id: 'dock' as const,
-                          label: '📥 Dock',
-                          action: () =>
-                            draggedPaneId && dispatch({ type: 'DOCK_SESSION', id: draggedPaneId })
-                        },
-                        {
-                          id: 'pair-auto' as const,
-                          label: '2 Columns',
-                          action: () => applyLayout('pair')
-                        },
-                        {
-                          id: 'swarm-auto' as const,
-                          label: '3 Columns',
-                          action: () => applyLayout('swarm')
-                        }
-                      ].map((opt) => {
-                        const isSelected = activeDropZone === opt.id
-                        return (
-                          <button
-                            key={opt.id}
-                            onClick={() => {
-                              opt.action()
-                              setIsDragging(false)
-                              setDraggedPaneId(null)
-                              setActiveDropZone(null)
-                            }}
-                            style={{
-                              padding: '5px 11px',
-                              backgroundColor: isSelected
-                                ? 'rgba(117,157,255,0.35)'
-                                : 'rgba(255,255,255,0.06)',
-                              border: isSelected
-                                ? '1px solid #8baeff'
-                                : '1px solid rgba(255,255,255,0.15)',
-                              borderRadius: '6px',
-                              color: isSelected ? '#8baeff' : '#fff',
-                              fontSize: '11.5px',
-                              fontWeight: isSelected ? 700 : 500,
-                              cursor: 'pointer',
-                              transition: 'all 0.12s',
-                              whiteSpace: 'nowrap',
-                              boxShadow: isSelected
-                                ? '0 0 12px rgba(117, 157, 255, 0.4)'
-                                : undefined
-                            }}
-                            onMouseOver={(e) => {
-                              e.currentTarget.style.backgroundColor = 'rgba(117,157,255,0.25)'
-                              e.currentTarget.style.borderColor = '#8baeff'
-                              e.currentTarget.style.color = '#8baeff'
-                            }}
-                            onMouseOut={(e) => {
-                              if (!isSelected) {
-                                e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.06)'
-                                e.currentTarget.style.borderColor = 'rgba(255,255,255,0.15)'
-                                e.currentTarget.style.color = '#fff'
-                              }
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {/* Perimeter Visual Drop Target Zones (Active when dragging) */}
-                {isDragging && (
-                  <>
-                    {/* Left Half Drop Zone Target */}
-                    <div
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
-                        bottom: 0,
-                        width: '50%',
-                        zIndex: 900,
-                        pointerEvents: 'none',
-                        backgroundColor:
-                          activeDropZone === 'left'
-                            ? 'rgba(117, 157, 255, 0.22)'
-                            : 'rgba(117, 157, 255, 0.03)',
-                        border:
-                          activeDropZone === 'left'
-                            ? '2px dashed #8baeff'
-                            : '1px dashed rgba(117, 157, 255, 0.2)',
-                        borderRadius: '10px',
-                        boxShadow:
-                          activeDropZone === 'left'
-                            ? '0 0 35px rgba(117, 157, 255, 0.4), inset 0 0 30px rgba(117, 157, 255, 0.2)'
-                            : 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        transition: 'all 0.15s ease-out'
-                      }}
-                    >
-                      <div
-                        style={{
-                          padding: '8px 16px',
-                          borderRadius: '8px',
-                          backgroundColor:
-                            activeDropZone === 'left' ? '#1d2a47' : 'rgba(16, 20, 30, 0.8)',
-                          border:
-                            activeDropZone === 'left'
-                              ? '1px solid #8baeff'
-                              : '1px solid rgba(255,255,255,0.12)',
-                          color: activeDropZone === 'left' ? '#8baeff' : '#aaa',
-                          fontSize: '13px',
-                          fontWeight: 600,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          boxShadow: '0 4px 16px rgba(0,0,0,0.6)'
-                        }}
-                      >
-                        <span style={{ fontSize: '15px' }}>◧</span>
-                        <span>
-                          {activeDropZone === 'left'
-                            ? 'Release to Snap Left (50%)'
-                            : 'Snap Left (Half)'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Right Half Drop Zone Target */}
-                    <div
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                        width: '50%',
-                        zIndex: 900,
-                        pointerEvents: 'none',
-                        backgroundColor:
-                          activeDropZone === 'right'
-                            ? 'rgba(117, 157, 255, 0.22)'
-                            : 'rgba(117, 157, 255, 0.03)',
-                        border:
-                          activeDropZone === 'right'
-                            ? '2px dashed #8baeff'
-                            : '1px dashed rgba(117, 157, 255, 0.2)',
-                        borderRadius: '10px',
-                        boxShadow:
-                          activeDropZone === 'right'
-                            ? '0 0 35px rgba(117, 157, 255, 0.4), inset 0 0 30px rgba(117, 157, 255, 0.2)'
-                            : 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        transition: 'all 0.15s ease-out'
-                      }}
-                    >
-                      <div
-                        style={{
-                          padding: '8px 16px',
-                          borderRadius: '8px',
-                          backgroundColor:
-                            activeDropZone === 'right' ? '#1d2a47' : 'rgba(16, 20, 30, 0.8)',
-                          border:
-                            activeDropZone === 'right'
-                              ? '1px solid #8baeff'
-                              : '1px solid rgba(255,255,255,0.12)',
-                          color: activeDropZone === 'right' ? '#8baeff' : '#aaa',
-                          fontSize: '13px',
-                          fontWeight: 600,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          boxShadow: '0 4px 16px rgba(0,0,0,0.6)'
-                        }}
-                      >
-                        <span style={{ fontSize: '15px' }}>◨</span>
-                        <span>
-                          {activeDropZone === 'right'
-                            ? 'Release to Snap Right (50%)'
-                            : 'Snap Right (Half)'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Top Half Drop Zone Target */}
-                    {activeDropZone === 'top' && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          height: '50%',
-                          zIndex: 920,
-                          pointerEvents: 'none',
-                          backgroundColor: 'rgba(117, 157, 255, 0.24)',
-                          border: '2px dashed #8baeff',
-                          borderRadius: '10px',
-                          boxShadow: '0 0 35px rgba(117, 157, 255, 0.45)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                      >
-                        <div
-                          style={{
-                            padding: '8px 18px',
-                            borderRadius: '8px',
-                            backgroundColor: '#1d2a47',
-                            border: '1px solid #8baeff',
-                            color: '#8baeff',
-                            fontSize: '13px',
-                            fontWeight: 600,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '8px',
-                            boxShadow: '0 4px 16px rgba(0,0,0,0.6)'
-                          }}
-                        >
-                          <span style={{ fontSize: '15px' }}>⬒</span>
-                          <span>Release to Snap Top (Half)</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Bottom Half Drop Zone Target */}
-                    {activeDropZone === 'bottom' && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          bottom: 0,
-                          left: 0,
-                          right: 0,
-                          height: '50%',
-                          zIndex: 920,
-                          pointerEvents: 'none',
-                          backgroundColor: 'rgba(117, 157, 255, 0.24)',
-                          border: '2px dashed #8baeff',
-                          borderRadius: '10px',
-                          boxShadow: '0 0 35px rgba(117, 157, 255, 0.45)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                      >
-                        <div
-                          style={{
-                            padding: '8px 18px',
-                            borderRadius: '8px',
-                            backgroundColor: '#1d2a47',
-                            border: '1px solid #8baeff',
-                            color: '#8baeff',
-                            fontSize: '13px',
-                            fontWeight: 600,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '8px',
-                            boxShadow: '0 4px 16px rgba(0,0,0,0.6)'
-                          }}
-                        >
-                          <span style={{ fontSize: '15px' }}>⬓</span>
-                          <span>Release to Snap Bottom (Half)</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Full Screen Drop Zone Target */}
-                    {activeDropZone === 'full' && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          inset: 0,
-                          zIndex: 930,
-                          pointerEvents: 'none',
-                          backgroundColor: 'rgba(117, 157, 255, 0.25)',
-                          border: '3px dashed #8baeff',
-                          borderRadius: '10px',
-                          boxShadow: '0 0 50px rgba(117, 157, 255, 0.5)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                      >
-                        <div
-                          style={{
-                            padding: '12px 24px',
-                            borderRadius: '10px',
-                            backgroundColor: '#1d2a47',
+                        : {}),
+                      ...(activeDropZone === 'right'
+                        ? {
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: '4px',
+                            backgroundColor: '#8baeff',
+                            boxShadow: '0 0 20px #8baeff'
+                          }
+                        : {}),
+                      ...(activeDropZone === 'top'
+                        ? {
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            height: '4px',
+                            backgroundColor: '#8baeff',
+                            boxShadow: '0 0 20px #8baeff'
+                          }
+                        : {}),
+                      ...(activeDropZone === 'bottom'
+                        ? {
+                            bottom: 0,
+                            left: 0,
+                            right: 0,
+                            height: '4px',
+                            backgroundColor: '#8baeff',
+                            boxShadow: '0 0 20px #8baeff'
+                          }
+                        : {}),
+                      ...(activeDropZone === 'dock'
+                        ? {
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: '4px',
+                            backgroundColor: '#f59e0b',
+                            boxShadow: '0 0 20px #f59e0b'
+                          }
+                        : {}),
+                      ...(activeDropZone === 'full'
+                        ? {
+                            inset: 0,
                             border: '2px solid #8baeff',
-                            color: '#fff',
-                            fontSize: '15px',
-                            fontWeight: 700,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '10px',
-                            boxShadow: '0 8px 30px rgba(0,0,0,0.7)'
-                          }}
-                        >
-                          <span style={{ fontSize: '18px' }}>⤢</span>
-                          <span>Release to Expand Full Screen</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Left Dock Drop Zone Target */}
-                    {activeDropZone === 'dock' && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          bottom: 0,
-                          width: '90px',
-                          zIndex: 940,
-                          pointerEvents: 'none',
-                          backgroundColor: 'rgba(239, 188, 105, 0.25)',
-                          border: '2px dashed #efbc69',
-                          borderRadius: '10px 0 0 10px',
-                          boxShadow: '0 0 35px rgba(239, 188, 105, 0.4)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          writingMode: 'vertical-rl',
-                          color: '#efbc69',
-                          fontWeight: 700,
-                          fontSize: '13px',
-                          letterSpacing: '1px'
-                        }}
-                      >
-                        📥 Release to Dock
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* 12-Column Blueprint Guidelines Overlay (Visible during Drag) */}
-                {isDragging && (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      inset: 0,
+                            boxShadow: 'inset 0 0 30px rgba(139, 174, 255, 0.25)'
+                          }
+                        : {}),
+                      zIndex: 1000,
                       pointerEvents: 'none',
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(12, 1fr)',
-                      gap: '12px',
-                      zIndex: 0,
-                      opacity: 0.35
+                      transition: 'all 120ms ease-out'
                     }}
-                  >
-                    {Array.from({ length: 12 }).map((_, c) => (
-                      <div
-                        key={c}
-                        style={{
-                          border: '1px dashed rgba(117, 157, 255, 0.4)',
-                          borderRadius: '8px',
-                          backgroundColor: 'rgba(117, 157, 255, 0.02)',
-                          display: 'flex',
-                          justifyContent: 'center',
-                          alignItems: 'flex-start',
-                          paddingTop: '8px'
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontSize: '9px',
-                            color: '#8baeff',
-                            fontFamily: 'monospace'
-                          }}
-                        >
-                          Col {c + 1}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                  />
                 )}
 
                 {/* Ghost Layout Blueprint Overlay (Visible on Hover over Layout Options) */}
@@ -2825,20 +2549,19 @@ function AppShell(): JSX.Element {
                     const clientX = mouseEvent.clientX ?? 0
                     const clientY = mouseEvent.clientY ?? 0
 
-                    const relX = (clientX - rect.left) / rect.width
-                    const relY = (clientY - rect.top) / rect.height
+                    const distLeft = clientX - rect.left
+                    const distRight = rect.right - clientX
+                    const distTop = clientY - rect.top
+                    const distBottom = rect.bottom - clientY
 
-                    if (relX < 0.05) {
-                      setActiveDropZone('dock')
-                    } else if (relX < 0.18) {
+                    // Non-intrusive perimeter snap (only triggers within 24px of screen edges)
+                    if (distLeft < 24) {
                       setActiveDropZone('left')
-                    } else if (relX > 0.82) {
+                    } else if (distRight < 24) {
                       setActiveDropZone('right')
-                    } else if (relY < 0.18 && relX >= 0.35 && relX <= 0.65) {
-                      setActiveDropZone('full')
-                    } else if (relY < 0.18) {
+                    } else if (distTop < 24) {
                       setActiveDropZone('top')
-                    } else if (relY > 0.82) {
+                    } else if (distBottom < 24) {
                       setActiveDropZone('bottom')
                     } else {
                       setActiveDropZone(null)
@@ -2927,6 +2650,7 @@ function AppShell(): JSX.Element {
                           }}
                         >
                           {pane.type === 'terminal' ? (
+                            <PaneErrorBoundary label={pane.name}>
                             <TerminalPane
                               id={pane.id}
                               name={pane.name}
@@ -2987,27 +2711,69 @@ function AppShell(): JSX.Element {
                               onSendMessage={(targetId, msg) =>
                                 sendCrossTerminalMessage(pane.id, targetId, msg)
                               }
-                              onAccountChange={(newAccountId, newProviderId, newEnv) => {
+                              onAccountChange={(
+                                newAccountId,
+                                newProviderId,
+                                newEnv,
+                                newCommand,
+                                suggestedName
+                              ) => {
+                                let updatedName: string | undefined
                                 setPanes((prev) =>
-                                  prev.map((p) =>
-                                    p.id === pane.id
-                                      ? {
-                                          ...p,
-                                          accountId: newAccountId,
-                                          providerId: newProviderId,
-                                          env: newEnv
-                                        }
-                                      : p
-                                  )
+                                  prev.map((p) => {
+                                    if (p.id !== pane.id) return p
+                                    const shouldRename =
+                                      p.name.startsWith('Terminal-') ||
+                                      p.name.includes('(') ||
+                                      p.name.endsWith(' Terminal')
+                                    updatedName = shouldRename
+                                      ? suggestedName || (newAccountId === undefined ? 'System shell' : p.name)
+                                      : p.name
+                                    return {
+                                      ...p,
+                                      accountId: newAccountId,
+                                      providerId: newProviderId,
+                                      env: newEnv,
+                                      command:
+                                        newAccountId === undefined && newCommand === undefined
+                                          ? undefined
+                                          : newCommand !== undefined
+                                            ? newCommand
+                                            : p.command,
+                                      name: updatedName
+                                    }
+                                  })
                                 )
+                                if (updatedName) {
+                                  dispatch({ type: 'RENAME_TERMINAL', id: pane.id, name: updatedName })
+                                }
                               }}
                             />
+                            </PaneErrorBoundary>
                           ) : (
+                            <PaneErrorBoundary label={pane.name}>
                             <WebChatPane
                               id={pane.id}
                               url={pane.url || 'https://claude.ai'}
                               title={pane.name}
                               partition={pane.partition}
+                              accountId={pane.accountId}
+                              onAccountChange={(acc) => {
+                                setPanes((prev) =>
+                                  prev.map((p) =>
+                                    p.id === pane.id
+                                      ? {
+                                          ...p,
+                                          name: acc.name,
+                                          url: acc.url,
+                                          partition: acc.partition,
+                                          accountId: acc.id
+                                        }
+                                      : p
+                                  )
+                                )
+                                dispatch({ type: 'RENAME_TERMINAL', id: pane.id, name: acc.name })
+                              }}
                               onDuplicate={() => duplicateWebChat(pane)}
                               onNewTab={() =>
                                 addWebChat(
@@ -3070,6 +2836,7 @@ function AppShell(): JSX.Element {
                                 )
                               }}
                             />
+                            </PaneErrorBoundary>
                           )}
                         </div>
                       )
@@ -3079,9 +2846,10 @@ function AppShell(): JSX.Element {
             </div>
 
           {state.mode === 'agent' && (
+            <PaneErrorBoundary label="Agent Dashboard">
             <AgentDashboard
               onOpenAccount={(acc) => {
-                addWebChat(acc.url, acc.name, acc.partition)
+                addWebChat(acc.url, acc.name, acc.partition, acc.id)
                 dispatch({ type: 'SET_MODE', mode: 'code' })
               }}
               onNewBrowser={() => {
@@ -3093,29 +2861,40 @@ function AppShell(): JSX.Element {
                 dispatch({ type: 'SET_MODE', mode: 'code' })
               }}
             />
+            </PaneErrorBoundary>
           )}
 
           {state.mode === 'usage' && (
             <main className="usage-dashboard">
+              <PaneErrorBoundary label="Usage Dashboard">
               <UsagePanel onOpenAccount={(acc) => addWebChat(acc.url, acc.name, acc.partition)} />
+              </PaneErrorBoundary>
             </main>
           )}
 
-          {state.mode === 'chat' && <ChatWorkspace />}
+          {state.mode === 'chat' && (
+            <PaneErrorBoundary label="Web Chat">
+              <ChatWorkspace />
+            </PaneErrorBoundary>
+          )}
           {state.mode === 'notes' && (
-            <Suspense fallback={<div className="studio-loading">Opening notebook…</div>}>
-              <NotesWorkspace />
-            </Suspense>
+            <PaneErrorBoundary label="Notes Workspace">
+              <Suspense fallback={<div className="studio-loading">Opening notebook…</div>}>
+                <NotesWorkspace />
+              </Suspense>
+            </PaneErrorBoundary>
           )}
           {state.mode === 'api' && (
-            <Suspense fallback={<div className="studio-loading">Opening API Studio…</div>}>
-              <ApiWorkspace
-                onRunInTerminal={(cmd) => {
-                  addTerminal('~', 'cURL Runner', cmd)
-                  dispatch({ type: 'SET_MODE', mode: 'code' })
-                }}
-              />
-            </Suspense>
+            <PaneErrorBoundary label="API Studio">
+              <Suspense fallback={<div className="studio-loading">Opening API Studio…</div>}>
+                <ApiWorkspace
+                  onRunInTerminal={(cmd) => {
+                    addTerminal('~', 'cURL Runner', cmd)
+                    dispatch({ type: 'SET_MODE', mode: 'code' })
+                  }}
+                />
+              </Suspense>
+            </PaneErrorBoundary>
           )}
         </div>
 
@@ -3130,6 +2909,7 @@ function AppShell(): JSX.Element {
         onOpenPalette={() => dispatch({ type: 'SET_SHOW_PALETTE', show: true })}
         onNewTerminal={() => addTerminal('~')}
         onOpenPortManager={() => setShowPortManager(true)}
+        onOpenClipboardHistory={() => setShowClipboardHistory(true)}
         onToggleFocus={() => {
           if (state.viewMode === 'full') {
             dispatch({ type: 'SET_VIEW_MODE', viewMode: 'grid' })
@@ -3142,6 +2922,16 @@ function AppShell(): JSX.Element {
       />
 
       {/* Global Modals */}
+      <ClipboardHistoryModal
+        isOpen={showClipboardHistory}
+        onClose={() => setShowClipboardHistory(false)}
+        onPasteToTerminal={(text) => {
+          const targetId = state.activeSessionId || (panes[0]?.id ?? null)
+          if (targetId) {
+            window.electron.ipcRenderer.send('pty-write', targetId, text)
+          }
+        }}
+      />
       {showNewModal && (
         <NewPanelModal
           onClose={() => setShowNewModal(false)}
@@ -3151,7 +2941,9 @@ function AppShell(): JSX.Element {
           onOpenFolderPicker={(title, onSelect) =>
             dispatch({ type: 'OPEN_FOLDER_EXPLORER', title, onSelect })
           }
-          onNewWebChat={(url, title, partition) => addWebChat(url, title, partition)}
+          onNewWebChat={(url, title, partition, accountId) =>
+            addWebChat(url, title, partition, accountId)
+          }
           onLaunchCLI={(command, name, accountId, customEnv) => {
             dispatch({
               type: 'OPEN_FOLDER_EXPLORER',
@@ -3169,7 +2961,9 @@ function AppShell(): JSX.Element {
           onNewTerminal={(cwd, name, command, providerId, accountId, customEnv) =>
             addTerminal(cwd, name, command, providerId, accountId, customEnv)
           }
-          onNewWebChat={(url, title, partition) => addWebChat(url, title, partition)}
+          onNewWebChat={(url, title, partition, accountId) =>
+            addWebChat(url, title, partition, accountId)
+          }
           onLaunchCLI={(command, name, cwd, accountId, customEnv) =>
             addTerminal(cwd || '~', name, command, `${command}-cli`, accountId, customEnv)
           }
@@ -3183,7 +2977,7 @@ function AppShell(): JSX.Element {
       {state.showSettings && (
         <SettingsModal
           onOpenAccountLogin={(account) => {
-            addWebChat(account.url, account.name, account.partition)
+            addWebChat(account.url, account.name, account.partition, account.id)
           }}
           onOpenTerminalWithAccount={(account, command) => {
             addTerminal(

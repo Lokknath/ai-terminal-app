@@ -23,10 +23,18 @@ export interface AccountUsage {
   observedAt?: number
 }
 
+export type UserRole = 'admin' | 'developer' | 'analyst' | 'agent' | 'viewer'
+export type UserStatus = 'active' | 'inactive' | 'pending_auth'
+
 export interface AIAccount {
   id: string
   providerId: 'claude' | 'chatgpt' | 'gemini' | 'custom'
   name: string
+  displayName?: string
+  email?: string
+  role?: UserRole
+  subscriptionTier?: string
+  status?: UserStatus
   url: string
   partition: string
   cliConfigDir?: string
@@ -35,7 +43,9 @@ export interface AIAccount {
   isDefault?: boolean
   usage?: AccountUsage
   envVars?: Record<string, string>
+  notes?: string
   createdAt: number
+  lastActiveAt?: number
 }
 
 export interface DetectedCLI {
@@ -149,6 +159,11 @@ export function getAccountEnv(account?: AIAccount): Record<string, string> {
       env.JETSKI_APP_DATA_DIR = appData
       env.GEMINI_DIR = cfgDir
       env.GEMINI_CLI_DIR = cfgDir
+      // Force file-backed token storage inside each account's isolated profile directory
+      // so macOS Keychain never shares a single OAuth token across Gemini accounts.
+      if (!env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE) {
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1'
+      }
     }
     if (account.googleEmail) {
       env.AGY_ACCOUNT = account.googleEmail

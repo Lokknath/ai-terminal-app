@@ -101,12 +101,19 @@ export default function FolderExplorerModal({
     }
   }
 
+  const isMacPlatform = navigator.platform.toLowerCase().includes('mac')
+  const nativePickerLabel = isMacPlatform
+    ? 'Finder'
+    : navigator.platform.toLowerCase().includes('win')
+      ? 'File Explorer'
+      : 'File Manager'
+
   const openNativeFinder = async (): Promise<void> => {
     try {
       const result = await window.api.selectDirectory(currentPath)
       if (result) onSelect(result)
     } catch {
-      setError('Could not open Finder. Try selecting a folder from the list.')
+      setError(`Could not open ${nativePickerLabel}. Try selecting a folder from the list.`)
     }
   }
 
@@ -283,10 +290,10 @@ export default function FolderExplorerModal({
             </div>
           </div>
 
-          {/* Native Finder Button */}
+          {/* Native System Picker Button */}
           <button
             onClick={openNativeFinder}
-            title="Browse in macOS Finder"
+            title={`Browse in system ${nativePickerLabel}`}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -303,7 +310,7 @@ export default function FolderExplorerModal({
               transition: 'all 0.15s'
             }}
           >
-            <Compass size={14} /> Open in Finder...
+            <Compass size={14} /> Open in {nativePickerLabel}...
           </button>
         </div>
 

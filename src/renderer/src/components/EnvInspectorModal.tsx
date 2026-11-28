@@ -1,6 +1,10 @@
 import { useState, useRef } from 'react'
-import { X, Search, Copy, Check, TerminalSquare, Key } from 'lucide-react'
+import { X, Search, Copy, Check, TerminalSquare, Key, Eye, EyeOff } from 'lucide-react'
 import { useDialogFocus } from '../hooks/useDialogFocus'
+
+function isSensitiveEnvKey(key: string): boolean {
+  return /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE)/i.test(key)
+}
 
 interface EnvInspectorModalProps {
   isOpen: boolean
@@ -17,6 +21,7 @@ export default function EnvInspectorModal({
 }: EnvInspectorModalProps): JSX.Element | null {
   const [search, setSearch] = useState('')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({})
   const dialogRef = useRef<HTMLDivElement>(null)
 
   useDialogFocus(dialogRef, onClose)
@@ -27,20 +32,30 @@ export default function EnvInspectorModal({
 
   const filteredEntries = envEntries.filter(([key, val]) => {
     const q = search.toLowerCase()
-    return key.toLowerCase().includes(q) || val.toLowerCase().includes(q)
+    return key.toLowerCase().includes(q) || (!isSensitiveEnvKey(key) && val.toLowerCase().includes(q))
   })
 
   const copyValue = (key: string, val: string): void => {
-    navigator.clipboard.writeText(`${key}=${val}`)
-    setCopiedKey(key)
-    setTimeout(() => setCopiedKey(null), 1500)
+    void window.api
+      .writeClipboardText(`${key}=${val}`)
+      .then(() => {
+        setCopiedKey(key)
+        setTimeout(() => setCopiedKey(null), 1500)
+      })
+      .catch(() => {})
   }
 
   const copyAll = (): void => {
-    const text = envEntries.map(([k, v]) => `${k}=${v}`).join('\n')
-    navigator.clipboard.writeText(text)
-    setCopiedKey('__ALL__')
-    setTimeout(() => setCopiedKey(null), 1500)
+    const text = envEntries
+      .map(([k, v]) => `${k}=${isSensitiveEnvKey(k) && !revealedKeys[k] ? '••••••••' : v}`)
+      .join('\n')
+    void window.api
+      .writeClipboardText(text)
+      .then(() => {
+        setCopiedKey('__ALL__')
+        setTimeout(() => setCopiedKey(null), 1500)
+      })
+      .catch(() => {})
   }
 
   return (
@@ -242,6 +257,9 @@ export default function EnvInspectorModal({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {filteredEntries.map(([key, val]) => {
                 const isCopied = copiedKey === key
+                const isSensitive = isSensitiveEnvKey(key)
+                const isRevealed = Boolean(revealedKeys[key])
+                const displayVal = isSensitive && !isRevealed ? '••••••••••••' : val
                 const isSpecial =
                   key.includes('DIR') ||
                   key.includes('HOME') ||
@@ -287,11 +305,34 @@ export default function EnvInspectorModal({
                           fontSize: '11.5px',
                           color: '#cbd5e1'
                         }}
-                        title={val}
+                        title={isSensitive && !isRevealed ? 'Hidden secret value' : val}
                       >
-                        {val}
+                        {displayVal}
                       </span>
                     </div>
+                    {isSensitive && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRevealedKeys((prev) => ({ ...prev, [key]: !prev[key] }))
+                        }
+                        title={isRevealed ? 'Hide secret' : 'Reveal secret'}
+                        aria-label={isRevealed ? `Hide ${key}` : `Reveal ${key}`}
+                        style={{
+                          background: 'transparent',
+                          border: '1px solid rgba(255, 255, 255, 0.1)',
+                          borderRadius: '4px',
+                          padding: '3px 6px',
+                          color: '#94a3b8',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          flexShrink: 0
+                        }}
+                      >
+                        {isRevealed ? <EyeOff size={11} /> : <Eye size={11} />}
+                      </button>
+                    )}
                     <button
                       onClick={() => copyValue(key, val)}
                       style={{

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useMemo } from 'react'
+import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
+import { createPortal } from 'react-dom'
 import { Terminal } from 'xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import 'xterm/css/xterm.css'
@@ -25,6 +26,8 @@ import {
   MoreHorizontal,
   GitBranch,
   Zap,
+  ZapOff,
+  Coffee,
   Key,
   Edit2,
   MessageSquareQuote,
@@ -38,12 +41,19 @@ import {
 } from '../types'
 import {
   detectAgentState,
+  getSuggestedAutoInput,
   stripAnsi,
   type AgentDetectionResult
 } from '../utils/agent-state-detector'
 import EnvInspectorModal from './EnvInspectorModal'
 import { SubscriptionBadge } from './SubscriptionBadge'
 import type { GitBranchInfo } from '../../../preload'
+import {
+  useWebviewInert,
+  useMenuReposition,
+  computeAnchoredMenuPosition,
+  type MenuPosition
+} from '../utils/floating-menu'
 
 interface TerminalPaneProps {
   id: string
@@ -80,7 +90,9 @@ interface TerminalPaneProps {
   onAccountChange?: (
     accountId: string | undefined,
     providerId: string,
-    env: Record<string, string>
+    env: Record<string, string>,
+    command?: string,
+    suggestedName?: string
   ) => void
 }
 
@@ -110,16 +122,51 @@ export default function TerminalPane({
   const termInstanceRef = useRef<Terminal | null>(null)
   const splitMenuRef = useRef<HTMLDivElement>(null)
   const accountMenuRef = useRef<HTMLDivElement>(null)
+  const accountButtonRef = useRef<HTMLButtonElement>(null)
+  const accountMenuPortalRef = useRef<HTMLDivElement>(null)
+  const splitButtonRef = useRef<HTMLButtonElement>(null)
+  const splitMenuPortalRef = useRef<HTMLDivElement>(null)
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const localhostMenuRef = useRef<HTMLDivElement>(null)
   const resizeMenuRef = useRef<HTMLDivElement>(null)
   const [showSplitMenu, setShowSplitMenu] = useState<'right' | 'down' | null>(null)
   const [showAccountMenu, setShowAccountMenu] = useState(false)
+  const [accountMenuPos, setAccountMenuPos] = useState<MenuPosition | null>(null)
+  const [splitMenuPos, setSplitMenuPos] = useState<MenuPosition | null>(null)
+  const [moreMenuPos, setMoreMenuPos] = useState<MenuPosition | null>(null)
   const [showLocalhostMenu, setShowLocalhostMenu] = useState(false)
   const [showResizeMenu, setShowResizeMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
   const [selectedAccountId, setSelectedAccountId] = useState<string | 'all'>(accountId || 'all')
+  const [prevPropAccountId, setPrevPropAccountId] = useState(accountId)
+  if (accountId !== prevPropAccountId) {
+    setPrevPropAccountId(accountId)
+    setSelectedAccountId(accountId || 'all')
+  }
   const [showCloseConfirm, setShowCloseConfirm] = useState(false)
+  const hasReceivedHistoryRef = useRef(false)
+  const latestNameRef = useRef(name)
+  const latestCwdRef = useRef(cwd)
+  const latestCommandRef = useRef(command)
+  const latestAccountIdRef = useRef(accountId)
+  const latestSelectedAccountIdRef = useRef(selectedAccountId)
+  const latestProviderIdRef = useRef(providerId)
+  const latestAccountsRef = useRef(state.aiAccounts)
+
+  useEffect(() => {
+    latestNameRef.current = name
+    latestCwdRef.current = cwd
+    latestCommandRef.current = command
+    latestAccountIdRef.current = accountId
+    latestSelectedAccountIdRef.current = selectedAccountId
+    latestProviderIdRef.current = providerId
+    latestAccountsRef.current = state.aiAccounts
+  }, [name, cwd, command, accountId, selectedAccountId, providerId, state.aiAccounts])
+
+  const handleClose = useCallback((): void => {
+    window.electron.ipcRenderer.send('pty-kill', id)
+    onClose()
+  }, [id, onClose])
 
   useEffect(() => {
     if (!showCloseConfirm) return
@@ -135,13 +182,7 @@ export default function TerminalPane({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [showCloseConfirm])
-
-  useEffect(() => {
-    if (accountId && accountId !== selectedAccountId) {
-      setSelectedAccountId(accountId)
-    }
-  }, [accountId])
+  }, [showCloseConfirm, handleClose])
   const [accountOverride, setAccountOverride] = useState(false)
   const [rateLimitPaused, setRateLimitPaused] = useState<{
     message: string
@@ -173,9 +214,16 @@ export default function TerminalPane({
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const moreMenuRef = useRef<HTMLDivElement>(null)
+  const moreMenuButtonRef = useRef<HTMLButtonElement>(null)
+  const moreMenuPortalRef = useRef<HTMLDivElement>(null)
 
   const [isEditingName, setIsEditingName] = useState(false)
   const [nameDraft, setNameDraft] = useState(name)
+  const [prevNameProp, setPrevNameProp] = useState(name)
+  if (name !== prevNameProp) {
+    setPrevNameProp(name)
+    setNameDraft(name)
+  }
   const [showSpeakDock, setShowSpeakDock] = useState(false)
   const [targetTerminalId, setTargetTerminalId] = useState<string>('')
   const [speakMessage, setSpeakMessage] = useState<string>('')
@@ -185,16 +233,21 @@ export default function TerminalPane({
     () => state.terminals.filter((t) => t.id !== id),
     [state.terminals, id]
   )
+  const effectiveTargetTerminalId = useMemo(
+    () =>
+      targetTerminalId && otherTerminals.some((t) => t.id === targetTerminalId)
+        ? targetTerminalId
+        : otherTerminals[0]?.id || '',
+    [targetTerminalId, otherTerminals]
+  )
 
-  useEffect(() => {
-    setNameDraft(name)
-  }, [name])
-
-  useEffect(() => {
-    if (showSpeakDock && !targetTerminalId && otherTerminals.length > 0) {
-      setTargetTerminalId(otherTerminals[0].id)
+  const effectiveSelectedAccountId: string | 'all' = useMemo(() => {
+    if (selectedAccountId === 'all') return 'all'
+    if (state.aiAccounts.length > 0 && !state.aiAccounts.some((a) => a.id === selectedAccountId)) {
+      return 'all'
     }
-  }, [showSpeakDock, targetTerminalId, otherTerminals])
+    return selectedAccountId
+  }, [selectedAccountId, state.aiAccounts])
 
   const getLastTerminalLines = (count = 20): string => {
     const term = termInstanceRef.current
@@ -216,15 +269,15 @@ export default function TerminalPane({
 
   const handleSendSpeak = async (): Promise<void> => {
     const msg = speakMessage.trim()
-    if (!msg || !targetTerminalId) return
-    const target = otherTerminals.find((t) => t.id === targetTerminalId)
+    if (!msg || !effectiveTargetTerminalId) return
+    const target = otherTerminals.find((t) => t.id === effectiveTargetTerminalId)
     if (!target) return
 
     const formattedPrompt = msg.endsWith('\r') ? msg : `${msg}\r`
     if (onSendMessage) {
-      await onSendMessage(targetTerminalId, formattedPrompt)
+      await onSendMessage(effectiveTargetTerminalId, formattedPrompt)
     } else {
-      window.electron.ipcRenderer.send('pty-write', targetTerminalId, formattedPrompt)
+      window.electron.ipcRenderer.send('pty-write', effectiveTargetTerminalId, formattedPrompt)
     }
 
     if (termInstanceRef.current) {
@@ -249,17 +302,23 @@ export default function TerminalPane({
   }
 
   const handleSendHandoffToSession = async (): Promise<void> => {
-    if (!targetTerminalId) return
-    const target = otherTerminals.find((t) => t.id === targetTerminalId)
+    if (!effectiveTargetTerminalId) return
+    const target = otherTerminals.find((t) => t.id === effectiveTargetTerminalId)
     if (!target) return
     try {
       const handoff = await window.api.generateHandoffState(
         cwd,
         name,
-        `Inter-session task handoff to ${target.name}`
+        `Inter-session task handoff to ${target.name}`,
+        accountId
       )
       if (!handoff.success) throw new Error('Could not generate handoff')
-      window.electron.ipcRenderer.send('pty-write', targetTerminalId, `${handoff.prompt}\r`)
+      const handoffCmd = `${handoff.prompt}\r`
+      if (onSendMessage) {
+        await onSendMessage(effectiveTargetTerminalId, handoffCmd)
+      } else {
+        window.electron.ipcRenderer.send('pty-write', effectiveTargetTerminalId, handoffCmd)
+      }
       if (termInstanceRef.current) {
         termInstanceRef.current.write(
           `\r\n\x1b[32m✔ [Handoff Delivered to ${target.name}]: ${handoff.handoffPath}\x1b[0m\r\n`
@@ -275,7 +334,12 @@ export default function TerminalPane({
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent): void => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node
+      if (
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(target) &&
+        (!moreMenuPortalRef.current || !moreMenuPortalRef.current.contains(target))
+      ) {
         setShowMoreMenu(false)
       }
     }
@@ -337,13 +401,143 @@ export default function TerminalPane({
 
   // Synchronize with external agent approvals/denials from Sidebar or Command Palette
   const termSession = useMemo(() => state.terminals.find((t) => t.id === id), [state.terminals, id])
+  const autoApprove = termSession?.autoApprove ?? false
+  const autoEnter = termSession?.autoEnter ?? false
+  const preventSleep = termSession?.preventSleep ?? false
   const effectiveAgentStatus = termSession?.agentState?.status ?? agentDetection.status
   const effectivePromptQuestion =
     termSession?.agentState?.promptQuestion !== undefined
       ? termSession.agentState.promptQuestion
       : agentDetection.promptQuestion
 
-  // Global hotkeys for in-pane approval: when this terminal is active & waiting, pressing 'y' approves and 'n' denies
+  const autoApproveTimerRef = useRef<NodeJS.Timeout | null>(null)
+
+  const executeApproval = useCallback(
+    (isAuto = false): void => {
+      if (autoApproveTimerRef.current) {
+        clearTimeout(autoApproveTimerRef.current)
+        autoApproveTimerRef.current = null
+      }
+      manualActionTimestampRef.current = Date.now()
+      stdoutBufferRef.current = ''
+      window.electron.ipcRenderer.send('pty-write', id, 'y\r')
+      termInstanceRef.current?.focus()
+      const nextState: AgentDetectionResult = {
+        status: 'working',
+        promptQuestion: undefined,
+        lastActiveAt: Date.now()
+      }
+      setAgentDetection(nextState)
+      dispatch({
+        type: 'UPDATE_TERMINAL_AGENT_STATE',
+        id,
+        agentState: nextState
+      })
+      if (isAuto) {
+        void window.api
+          .sendDesktopNotification({
+            title: `[Auto-Approved] ${name}`,
+            body: `Sent 'y' to continue: ${effectivePromptQuestion || 'Confirmation prompt'}`,
+            paneId: id
+          })
+          .catch(() => {})
+      }
+    },
+    [id, name, effectivePromptQuestion, dispatch]
+  )
+
+  const executeEnter = useCallback(
+    (isAuto = false): void => {
+      if (autoApproveTimerRef.current) {
+        clearTimeout(autoApproveTimerRef.current)
+        autoApproveTimerRef.current = null
+      }
+      manualActionTimestampRef.current = Date.now()
+      stdoutBufferRef.current = ''
+      window.electron.ipcRenderer.send('pty-write', id, '\r')
+      termInstanceRef.current?.focus()
+      const nextState: AgentDetectionResult = {
+        status: 'working',
+        promptQuestion: undefined,
+        lastActiveAt: Date.now()
+      }
+      setAgentDetection(nextState)
+      dispatch({
+        type: 'UPDATE_TERMINAL_AGENT_STATE',
+        id,
+        agentState: nextState
+      })
+      if (isAuto) {
+        void window.api
+          .sendDesktopNotification({
+            title: `[Auto-Enter] ${name}`,
+            body: `Sent Enter to continue: ${effectivePromptQuestion || 'Prompt or file access request'}`,
+            paneId: id
+          })
+          .catch(() => {})
+      }
+    },
+    [id, name, effectivePromptQuestion, dispatch]
+  )
+
+  const executeDeny = useCallback((): void => {
+    if (autoApproveTimerRef.current) {
+      clearTimeout(autoApproveTimerRef.current)
+      autoApproveTimerRef.current = null
+    }
+    manualActionTimestampRef.current = Date.now()
+    stdoutBufferRef.current = ''
+    window.electron.ipcRenderer.send('pty-write', id, 'n\r')
+    termInstanceRef.current?.focus()
+    const nextState: AgentDetectionResult = {
+      status: 'idle',
+      promptQuestion: undefined,
+      lastActiveAt: Date.now()
+    }
+    setAgentDetection(nextState)
+    dispatch({
+      type: 'UPDATE_TERMINAL_AGENT_STATE',
+      id,
+      agentState: nextState
+    })
+  }, [id, dispatch])
+
+  // Run Auto-Approve / Auto-Enter if waiting and either autoApprove or autoEnter is active
+  useEffect(() => {
+    if (effectiveAgentStatus === 'waiting' && (autoApprove || autoEnter)) {
+      if (autoApproveTimerRef.current) clearTimeout(autoApproveTimerRef.current)
+      autoApproveTimerRef.current = setTimeout(() => {
+        const suggestion = getSuggestedAutoInput(effectivePromptQuestion, stdoutBufferRef.current)
+        if (autoEnter && suggestion.key === '\r') {
+          executeEnter(true)
+        } else if (autoApprove && suggestion.key === 'y\r') {
+          executeApproval(true)
+        } else if (autoEnter) {
+          executeEnter(true)
+        } else {
+          executeApproval(true)
+        }
+      }, 500)
+    } else if (autoApproveTimerRef.current) {
+      clearTimeout(autoApproveTimerRef.current)
+      autoApproveTimerRef.current = null
+    }
+    return () => {
+      if (autoApproveTimerRef.current) {
+        clearTimeout(autoApproveTimerRef.current)
+        autoApproveTimerRef.current = null
+      }
+    }
+  }, [
+    effectiveAgentStatus,
+    autoApprove,
+    autoEnter,
+    effectivePromptQuestion,
+    executeApproval,
+    executeEnter
+  ])
+
+  // Global hotkeys for in-pane approval: when this terminal is active & waiting, pressing 'y' approves, 'n' denies, and 'Enter' sends enter
   useEffect(() => {
     if (effectiveAgentStatus !== 'waiting' || state.activeSessionId !== id) return undefined
     const handleKeyDown = (e: KeyboardEvent): void => {
@@ -351,49 +545,18 @@ export default function TerminalPane({
       if (['INPUT', 'TEXTAREA'].includes(activeTag)) return
       if (e.key === 'y' || e.key === 'Y') {
         e.preventDefault()
-        manualActionTimestampRef.current = Date.now()
-        stdoutBufferRef.current = ''
-        window.electron.ipcRenderer.send('pty-write', id, 'y\r')
-        termInstanceRef.current?.focus()
-        setAgentDetection({
-          status: 'working',
-          promptQuestion: undefined,
-          lastActiveAt: Date.now()
-        })
-        dispatch({
-          type: 'UPDATE_TERMINAL_AGENT_STATE',
-          id,
-          agentState: {
-            status: 'working',
-            promptQuestion: undefined,
-            lastActiveAt: Date.now()
-          }
-        })
+        executeApproval(false)
       } else if (e.key === 'n' || e.key === 'N') {
         e.preventDefault()
-        manualActionTimestampRef.current = Date.now()
-        stdoutBufferRef.current = ''
-        window.electron.ipcRenderer.send('pty-write', id, 'n\r')
-        termInstanceRef.current?.focus()
-        setAgentDetection({
-          status: 'idle',
-          promptQuestion: undefined,
-          lastActiveAt: Date.now()
-        })
-        dispatch({
-          type: 'UPDATE_TERMINAL_AGENT_STATE',
-          id,
-          agentState: {
-            status: 'idle',
-            promptQuestion: undefined,
-            lastActiveAt: Date.now()
-          }
-        })
+        executeDeny()
+      } else if (e.key === 'Enter') {
+        e.preventDefault()
+        executeEnter(false)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [effectiveAgentStatus, state.activeSessionId, id, dispatch])
+  }, [effectiveAgentStatus, state.activeSessionId, id, executeApproval, executeDeny, executeEnter])
 
   // Synchronize terminal font zoom across all open panes
   useEffect(() => {
@@ -426,7 +589,7 @@ export default function TerminalPane({
   const previousAccountsRef = useRef<AIAccount[]>([])
   const [cliAuthInfo, setCliAuthInfo] = useState<Record<string, string>>({})
 
-  // Detect CLI Google account auth status (e.g. bindu2k123@gmail.com)
+  // Detect CLI account auth status for configured provider profiles
   useEffect(() => {
     let active = true
     void Promise.all(
@@ -610,22 +773,66 @@ export default function TerminalPane({
     termInstanceRef.current?.focus()
   }
 
+  const computeAccountMenuPosition = useCallback(
+    () =>
+      computeAnchoredMenuPosition(accountButtonRef.current, {
+        width: 300,
+        maxHeight: 320,
+        align: 'left'
+      }),
+    []
+  )
+
+  const computeMoreMenuPosition = useCallback(
+    () =>
+      computeAnchoredMenuPosition(moreMenuButtonRef.current, {
+        width: 225,
+        maxHeight: 420,
+        align: 'right'
+      }),
+    []
+  )
+
+  const computeSplitMenuPosition = useCallback(
+    () =>
+      computeAnchoredMenuPosition(splitButtonRef.current, {
+        width: 225,
+        maxHeight: 380,
+        align: 'right'
+      }),
+    []
+  )
+
+  useWebviewInert(Boolean(showAccountMenu || showMoreMenu || showSplitMenu))
+  useMenuReposition(showAccountMenu, computeAccountMenuPosition, setAccountMenuPos)
+  useMenuReposition(showMoreMenu, computeMoreMenuPosition, setMoreMenuPos)
+  useMenuReposition(Boolean(showSplitMenu), computeSplitMenuPosition, setSplitMenuPos)
+
   // Close menus on outside click
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent): void => {
-      if (splitMenuRef.current && !splitMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node
+      if (
+        splitMenuRef.current &&
+        !splitMenuRef.current.contains(target) &&
+        (!splitMenuPortalRef.current || !splitMenuPortalRef.current.contains(target))
+      ) {
         setShowSplitMenu(null)
       }
-      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+      if (
+        accountMenuRef.current &&
+        !accountMenuRef.current.contains(target) &&
+        (!accountMenuPortalRef.current || !accountMenuPortalRef.current.contains(target))
+      ) {
         setShowAccountMenu(false)
       }
-      if (localhostMenuRef.current && !localhostMenuRef.current.contains(e.target as Node)) {
+      if (localhostMenuRef.current && !localhostMenuRef.current.contains(target)) {
         setShowLocalhostMenu(false)
       }
-      if (resizeMenuRef.current && !resizeMenuRef.current.contains(e.target as Node)) {
+      if (resizeMenuRef.current && !resizeMenuRef.current.contains(target)) {
         setShowResizeMenu(false)
       }
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(target)) {
         setContextMenu(null)
       }
     }
@@ -644,7 +851,8 @@ export default function TerminalPane({
       const handoff = await window.api.generateHandoffState(
         cwd || '~',
         currentAcc?.name || 'Primary Agent',
-        'Session paused due to rate limit. Resuming task without replaying chat history.'
+        'Session paused due to rate limit. Resuming task without replaying chat history.',
+        selectedAccountId
       )
       if (!handoff.success)
         throw new Error('Could not save the handoff file. Check folder permissions and try again.')
@@ -867,8 +1075,15 @@ export default function TerminalPane({
       }
       fitAddon.fit()
       term.focus()
-      window.electron.ipcRenderer.send('pty-create', id, name, cwd, command, activeEnvRef.current)
-      if (Object.keys(activeEnvRef.current).length > 0) {
+      window.electron.ipcRenderer.send(
+        'pty-create',
+        id,
+        latestNameRef.current,
+        latestCwdRef.current,
+        latestCommandRef.current,
+        activeEnvRef.current
+      )
+      if (Object.keys(activeEnvRef.current).length > 0 && !hasReceivedHistoryRef.current) {
         const profileDir =
           activeEnvRef.current.ANTIGRAVITY_APP_DATA_DIR ||
           activeEnvRef.current.CLAUDE_CONFIG_DIR ||
@@ -945,23 +1160,29 @@ export default function TerminalPane({
             const isCurrentPaneFocused =
               activeSessionIdRef.current === id && document.hasFocus() && !document.hidden
             if (!isCurrentPaneFocused) {
-              const matchedAcc = state.aiAccounts.find(
-                (a) => a.id === accountId || a.providerId === providerId
-              )
-              const subLabel =
-                providerId === 'claude'
+              const currentSelId = latestSelectedAccountIdRef.current
+              const propAccId = latestAccountIdRef.current
+              const currentProvId = latestProviderIdRef.current
+              const accounts = latestAccountsRef.current
+              const matchedAcc =
+                (currentSelId && currentSelId !== 'all'
+                  ? accounts.find((a) => a.id === currentSelId)
+                  : undefined) ||
+                (propAccId ? accounts.find((a) => a.id === propAccId) : undefined) ||
+                accounts.find((a) => a.providerId === currentProvId)
+              const subLabel = matchedAcc
+                ? `[${matchedAcc.name}]`
+                : currentProvId === 'claude'
                   ? '[Claude Pro]'
-                  : providerId === 'chatgpt'
+                  : currentProvId === 'chatgpt'
                     ? '[ChatGPT Plus]'
-                    : providerId === 'gemini'
+                    : currentProvId === 'gemini'
                       ? '[Gemini Advanced]'
-                      : matchedAcc
-                        ? `[${matchedAcc.name}]`
-                        : '[AI Agent]'
+                      : '[AI Agent]'
               const title =
                 detected.status === 'waiting'
-                  ? `${subLabel} Permission Needed: ${name}`
-                  : `${subLabel} Finished: ${name}`
+                  ? `${subLabel} Permission Needed: ${latestNameRef.current}`
+                  : `${subLabel} Finished: ${latestNameRef.current}`
               const body =
                 detected.status === 'waiting'
                   ? detected.promptQuestion || 'An agent command requires confirmation'
@@ -977,6 +1198,7 @@ export default function TerminalPane({
 
     const onHistoryHandler = (_: unknown, historyData: string): void => {
       if (typeof historyData === 'string' && historyData.length > 0) {
+        hasReceivedHistoryRef.current = true
         term.write(historyData)
         stdoutBufferRef.current = historyData.slice(-5000)
         const detected = detectAgentState(stdoutBufferRef.current)
@@ -1089,7 +1311,7 @@ export default function TerminalPane({
       termInstanceRef.current = null
       fitAddonRef.current = null
     }
-  }, [id, name, cwd, command])
+  }, [id])
 
   // Auto-reconnect terminal when system wakes from sleep or screen unlocks
   useEffect(() => {
@@ -1097,23 +1319,18 @@ export default function TerminalPane({
     const unsubscribe = window.api.onSystemResume(() => {
       const term = termInstanceRef.current
       if (!term) return
-      // Brief delay lets PTY process re-settle after wake
+      // Silently re-fit and sync PTY on system resume without corrupting shell prompt text
       setTimeout(() => {
         try {
-          term.write('\r\n\x1b[33m⚡ System woke — reconnecting terminal…\x1b[0m\r\n')
+          fitAddonRef.current?.fit()
           window.electron.ipcRenderer.send('pty-reconnect', id)
         } catch {
           /* ignore */
         }
-      }, 800)
+      }, 400)
     })
     return unsubscribe
   }, [id])
-
-  const handleClose = (): void => {
-    window.electron.ipcRenderer.send('pty-kill', id)
-    onClose()
-  }
 
   const restartTerminal = (): void => {
     setTerminalError(null)
@@ -1149,7 +1366,9 @@ export default function TerminalPane({
     activeEnvRef.current = { ...newEnv }
 
     let commandToRun = launchCommand !== undefined ? launchCommand : command
-    if (accId !== 'all' && launchCommand === undefined) {
+    if (accId === 'all' && launchCommand === undefined) {
+      commandToRun = undefined
+    } else if (accId !== 'all' && launchCommand === undefined) {
       const acc = state.aiAccounts.find((a) => a.id === accId)
       if (acc && command) {
         if (command.includes('login')) {
@@ -1178,23 +1397,48 @@ export default function TerminalPane({
       accId !== 'all'
         ? state.aiAccounts.find((a) => a.id === accId)?.providerId || providerId
         : 'local'
+    const suggestedName =
+      accId === 'all' ? undefined : `${label} (${commandToRun || 'Shell'})`
 
-    onAccountChange?.(accId === 'all' ? undefined : accId, targetProviderId, newEnv)
+    onAccountChange?.(
+      accId === 'all' ? undefined : accId,
+      targetProviderId,
+      newEnv,
+      commandToRun,
+      suggestedName
+    )
     dispatch({
       type: 'UPDATE_TERMINAL_ACCOUNT',
       id,
       accountId: accId === 'all' ? undefined : accId,
       providerId: targetProviderId,
+      command: commandToRun,
       env: newEnv
     })
 
-    window.electron.ipcRenderer.send('pty-restart', id, name, cwd, commandToRun, newEnv)
+    window.electron.ipcRenderer.send(
+      'pty-restart',
+      id,
+      suggestedName || name,
+      cwd,
+      commandToRun,
+      newEnv
+    )
   }
 
   const isActive = state.activeSessionId === id
 
   return (
     <div
+      className={`terminal-pane-container ${
+        effectiveAgentStatus === 'waiting'
+          ? 'pane-status-waiting'
+          : effectiveAgentStatus === 'working'
+            ? 'pane-status-working'
+            : isActive
+              ? 'pane-status-active'
+              : ''
+      }`}
       onMouseDown={() => {
         dispatch({ type: 'SET_ACTIVE_SESSION', id })
         if (state.viewMode === 'full') {
@@ -1256,6 +1500,7 @@ export default function TerminalPane({
           }}
         >
           <div
+            className={effectiveAgentStatus === 'waiting' ? 'pane-status-beacon-waiting' : ''}
             style={{
               width: '8px',
               height: '8px',
@@ -1394,15 +1639,24 @@ export default function TerminalPane({
           {/* AI Credentials Selector & Active Badge */}
           <div style={{ position: 'relative', flexShrink: 0 }} ref={accountMenuRef}>
             <button
+              ref={accountButtonRef}
               className="profile-selector"
-              onClick={() => setShowAccountMenu(!showAccountMenu)}
+              onClick={() => {
+                if (showAccountMenu) {
+                  setShowAccountMenu(false)
+                  setAccountMenuPos(null)
+                } else {
+                  setAccountMenuPos(computeAccountMenuPosition())
+                  setShowAccountMenu(true)
+                }
+              }}
               aria-expanded={showAccountMenu}
               aria-haspopup="menu"
               title={
-                selectedAccountId === 'all'
+                effectiveSelectedAccountId === 'all'
                   ? 'System shell without a Nexus account override'
                   : (() => {
-                      const acc = state.aiAccounts.find((a) => a.id === selectedAccountId)
+                      const acc = state.aiAccounts.find((a) => a.id === effectiveSelectedAccountId)
                       if (!acc) return 'Select Account'
                       const email = cliAuthInfo[acc.id] || acc.googleEmail
                       return `${acc.name}${email ? ` (${email})` : ''} · Directory: ${acc.cliConfigDir || 'Default'}`
@@ -1415,14 +1669,14 @@ export default function TerminalPane({
                 padding: '3px 9px',
                 borderRadius: '5px',
                 border:
-                  selectedAccountId !== 'all'
+                  effectiveSelectedAccountId !== 'all'
                     ? '1px solid rgba(117, 157, 255, 0.35)'
                     : '1px solid rgba(255, 255, 255, 0.12)',
                 backgroundColor:
-                  selectedAccountId !== 'all'
+                  effectiveSelectedAccountId !== 'all'
                     ? 'rgba(117, 157, 255, 0.1)'
                     : 'rgba(255, 255, 255, 0.04)',
-                color: selectedAccountId !== 'all' ? '#8baeff' : '#ccc',
+                color: effectiveSelectedAccountId !== 'all' ? '#8baeff' : '#ccc',
                 fontSize: '11px',
                 fontWeight: 600,
                 cursor: 'pointer',
@@ -1433,12 +1687,12 @@ export default function TerminalPane({
               }}
               onMouseOut={(e) => {
                 e.currentTarget.style.borderColor =
-                  selectedAccountId !== 'all'
+                  effectiveSelectedAccountId !== 'all'
                     ? 'rgba(117, 157, 255, 0.35)'
                     : 'rgba(255, 255, 255, 0.12)'
               }}
             >
-              <Sparkles size={11} color={selectedAccountId !== 'all' ? '#8baeff' : '#888'} />
+              <Sparkles size={11} color={effectiveSelectedAccountId !== 'all' ? '#8baeff' : '#888'} />
               <span
                 style={{
                   maxWidth: '220px',
@@ -1449,11 +1703,11 @@ export default function TerminalPane({
                   verticalAlign: 'middle'
                 }}
               >
-                {selectedAccountId === 'all'
+                {effectiveSelectedAccountId === 'all'
                   ? 'System shell'
                   : (() => {
-                      const acc = state.aiAccounts.find((a) => a.id === selectedAccountId)
-                      if (!acc) return 'Account'
+                      const acc = state.aiAccounts.find((a) => a.id === effectiveSelectedAccountId)
+                      if (!acc) return 'System shell'
                       const icon =
                         acc.providerId === 'claude'
                           ? '🧠'
@@ -1468,35 +1722,38 @@ export default function TerminalPane({
               <ChevronDown size={10} />
             </button>
 
-            {showAccountMenu && (
-              <div
-                role="menu"
-                style={{
-                  position: 'absolute',
-                  top: 'calc(100% + 4px)',
-                  left: 0,
-                  backgroundColor: '#18181f',
-                  border: '1px solid rgba(117, 157, 255, 0.4)',
-                  borderRadius: '8px',
-                  padding: '6px',
-                  boxShadow: '0 10px 30px rgba(0,0,0,0.85)',
-                  zIndex: 1000,
-                  minWidth: '280px',
-                  maxHeight: 'min(300px, 42vh)',
-                  overflowY: 'auto'
-                }}
-              >
+            {showAccountMenu &&
+              accountMenuPos &&
+              createPortal(
                 <div
+                  ref={accountMenuPortalRef}
+                  role="menu"
                   style={{
-                    fontSize: '10px',
-                    color: '#888',
-                    padding: '4px 8px',
-                    fontWeight: 700,
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.5px'
+                    position: 'fixed',
+                    top: accountMenuPos.top,
+                    left: accountMenuPos.left,
+                    backgroundColor: '#18181f',
+                    border: '1px solid rgba(117, 157, 255, 0.4)',
+                    borderRadius: '8px',
+                    padding: '6px',
+                    boxShadow: '0 10px 30px rgba(0,0,0,0.85)',
+                    zIndex: 99999,
+                    minWidth: '280px',
+                    maxHeight: 'min(320px, 50vh)',
+                    overflowY: 'auto'
                   }}
                 >
-                  Active AI Account & Profile
+                  <div
+                    style={{
+                      fontSize: '10px',
+                      color: '#888',
+                      padding: '4px 8px',
+                      fontWeight: 700,
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.5px'
+                    }}
+                  >
+                    Active AI Account & Profile
                 </div>
 
                 <button
@@ -1508,7 +1765,9 @@ export default function TerminalPane({
                     justifyContent: 'space-between',
                     padding: '6px 8px',
                     background:
-                      selectedAccountId === 'all' ? 'rgba(117,157,255,0.12)' : 'transparent',
+                      effectiveSelectedAccountId === 'all'
+                        ? 'rgba(117,157,255,0.12)'
+                        : 'transparent',
                     border: 'none',
                     borderRadius: '4px',
                     color: '#eee',
@@ -1521,14 +1780,16 @@ export default function TerminalPane({
                   }
                   onMouseOut={(e) =>
                     (e.currentTarget.style.backgroundColor =
-                      selectedAccountId === 'all' ? 'rgba(117,157,255,0.12)' : 'transparent')
+                      effectiveSelectedAccountId === 'all'
+                        ? 'rgba(117,157,255,0.12)'
+                        : 'transparent')
                   }
                 >
                   <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <span>🌐</span>
                     <span>System shell</span>
                   </span>
-                  {selectedAccountId === 'all' && <Check size={12} color="#8baeff" />}
+                  {effectiveSelectedAccountId === 'all' && <Check size={12} color="#8baeff" />}
                 </button>
 
                 {state.aiAccounts.map((acc) => {
@@ -1540,80 +1801,113 @@ export default function TerminalPane({
                         : acc.providerId === 'gemini'
                           ? '💎'
                           : '🦁'
-                  const isSelected = selectedAccountId === acc.id
+                  const isSelected = effectiveSelectedAccountId === acc.id
                   const email = cliAuthInfo[acc.id] || acc.googleEmail
+                  const cliCmd = getProviderCliCommand(acc.providerId, acc)
                   return (
-                    <button
+                    <div
                       key={acc.id}
-                      onClick={() => selectAccount(acc.id)}
                       style={{
                         width: '100%',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
-                        padding: '6px 8px',
+                        gap: '6px',
+                        padding: '4px 6px',
                         background: isSelected ? 'rgba(117,157,255,0.12)' : 'transparent',
-                        border: 'none',
-                        borderRadius: '4px',
-                        color: '#eee',
-                        fontSize: '11px',
-                        cursor: 'pointer',
-                        textAlign: 'left'
+                        borderRadius: '4px'
                       }}
-                      onMouseOver={(e) =>
-                        (e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.06)')
-                      }
-                      onMouseOut={(e) =>
-                        (e.currentTarget.style.backgroundColor = isSelected
-                          ? 'rgba(117,157,255,0.12)'
-                          : 'transparent')
-                      }
                     >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '1px' }}>
-                        <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span>{icon}</span>
-                          <span style={{ fontWeight: isSelected ? 600 : 400 }}>{acc.name}</span>
-                          <SubscriptionBadge type={acc.usage?.tier} />
-                        </span>
-                        {email && (
-                          <span
-                            style={{
-                              fontSize: '10px',
-                              color: '#4caf50',
-                              paddingLeft: '22px'
-                            }}
-                          >
-                            Logged In: {email}
-                          </span>
-                        )}
-                      </div>
-                      <span
+                      <button
+                        type="button"
+                        onClick={() => selectAccount(acc.id)}
                         style={{
-                          fontSize: '9px',
-                          color: isSelected ? '#8baeff' : email ? '#4caf50' : '#888',
+                          flex: 1,
+                          minWidth: 0,
                           display: 'flex',
                           alignItems: 'center',
-                          gap: '4px'
+                          justifyContent: 'space-between',
+                          padding: '2px',
+                          background: 'transparent',
+                          border: 'none',
+                          color: '#eee',
+                          fontSize: '11px',
+                          cursor: 'pointer',
+                          textAlign: 'left'
                         }}
                       >
-                        {isSelected ? (
-                          <span style={{ color: '#8baeff', fontWeight: 600 }}>Active ✓</span>
-                        ) : (
-                          <span style={{ color: '#aaa', fontSize: '9px' }}>Switch ↵</span>
-                        )}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <span>{icon}</span>
+                            <span
+                              style={{
+                                fontWeight: isSelected ? 600 : 400,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              {acc.name}
+                            </span>
+                            <SubscriptionBadge type={acc.usage?.tier} />
+                          </span>
+                          {email && (
+                            <span
+                              style={{
+                                fontSize: '10px',
+                                color: '#4caf50',
+                                paddingLeft: '22px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              Logged In: {email}
+                            </span>
+                          )}
+                        </div>
                         <span
                           style={{
-                            fontSize: '8px',
-                            padding: '1px 4px',
-                            borderRadius: '3px',
-                            backgroundColor: 'rgba(117,157,255,0.1)',
-                            color: '#8baeff'
+                            fontSize: '9px',
+                            color: isSelected ? '#8baeff' : email ? '#4caf50' : '#888',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            flexShrink: 0
                           }}
                         >
-                          {email ? 'Logged In' : 'Native Auth'}
+                          {isSelected ? (
+                            <span style={{ color: '#8baeff', fontWeight: 600 }}>Active ✓</span>
+                          ) : (
+                            <span style={{ color: '#aaa', fontSize: '9px' }}>Switch ↵</span>
+                          )}
                         </span>
-                      </span>
-                    </button>
+                      </button>
+                      {cliCmd && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            selectAccount(acc.id, cliCmd)
+                          }}
+                          title={`Switch to ${acc.name} and launch ${cliCmd}`}
+                          style={{
+                            fontSize: '9px',
+                            padding: '3px 6px',
+                            borderRadius: '4px',
+                            backgroundColor: 'rgba(117,157,255,0.14)',
+                            border: '1px solid rgba(117,157,255,0.35)',
+                            color: '#8baeff',
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                            fontWeight: 600,
+                            flexShrink: 0
+                          }}
+                        >
+                          ▶ {cliCmd}
+                        </button>
+                      )}
+                    </div>
                   )
                 })}
 
@@ -1703,9 +1997,133 @@ export default function TerminalPane({
                 >
                   ⚙️ Manage Accounts & Profiles in Settings...
                 </button>
-              </div>
-            )}
+              </div>,
+                document.body
+              )}
           </div>
+
+          {/* Per-Terminal Auto-Approve Toggle (Autonomous execution in background) */}
+          <button
+            type="button"
+            className={`auto-approve-toggle ${autoApprove ? 'is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              dispatch({
+                type: 'TOGGLE_TERMINAL_AUTO_APPROVE',
+                id
+              })
+            }}
+            title={
+              autoApprove
+                ? '⚡ Auto-Approve is ON: Confirmation prompts ([y/N], file edits, bash commands) are approved automatically'
+                : 'Auto-Approve is OFF: Click to automatically approve agent prompts in background'
+            }
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 8px',
+              borderRadius: '5px',
+              border: autoApprove
+                ? '1px solid rgba(16, 185, 129, 0.45)'
+                : '1px solid rgba(255, 255, 255, 0.12)',
+              backgroundColor: autoApprove
+                ? 'rgba(16, 185, 129, 0.15)'
+                : 'rgba(255, 255, 255, 0.04)',
+              color: autoApprove ? '#10b981' : '#94a3b8',
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              transition: 'all 0.15s',
+              boxShadow: autoApprove ? '0 0 8px rgba(16, 185, 129, 0.25)' : 'none',
+              flexShrink: 0
+            }}
+          >
+            {autoApprove ? <Zap size={11} color="#10b981" /> : <ZapOff size={11} color="#64748b" />}
+            <span>Auto-Approve {autoApprove ? 'ON' : 'OFF'}</span>
+          </button>
+
+          {/* Per-Terminal Auto-Enter Toggle (Automatic Enter for prompts & file access) */}
+          <button
+            type="button"
+            className={`auto-enter-toggle ${autoEnter ? 'is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              dispatch({
+                type: 'TOGGLE_TERMINAL_AUTO_ENTER',
+                id
+              })
+            }}
+            title={
+              autoEnter
+                ? '⚡ Auto-Enter is ON: Prompts, user-interaction, and file access requests are automatically submitted with Enter'
+                : 'Auto-Enter is OFF: Click to automatically send Enter when prompts or file access are required'
+            }
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 8px',
+              borderRadius: '5px',
+              border: autoEnter
+                ? '1px solid rgba(56, 189, 248, 0.45)'
+                : '1px solid rgba(255, 255, 255, 0.12)',
+              backgroundColor: autoEnter
+                ? 'rgba(56, 189, 248, 0.15)'
+                : 'rgba(255, 255, 255, 0.04)',
+              color: autoEnter ? '#38bdf8' : '#94a3b8',
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              transition: 'all 0.15s',
+              boxShadow: autoEnter ? '0 0 8px rgba(56, 189, 248, 0.25)' : 'none',
+              flexShrink: 0
+            }}
+          >
+            <CornerDownLeft size={11} color={autoEnter ? '#38bdf8' : '#64748b'} />
+            <span>Auto-Enter {autoEnter ? 'ON' : 'OFF'}</span>
+          </button>
+
+          {/* Per-Terminal Run-When-Away / Prevent-Sleep Toggle */}
+          <button
+            type="button"
+            className={`run-when-away-toggle ${preventSleep ? 'is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              dispatch({
+                type: 'TOGGLE_TERMINAL_PREVENT_SLEEP',
+                id
+              })
+            }}
+            title={
+              preventSleep
+                ? '☕ Run-When-Away is ON: Prevents computer from sleeping while this specific terminal is running a task. Automatically releases when finished.'
+                : 'Run-When-Away is OFF: Click to prevent computer sleep for this session while running tasks'
+            }
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 8px',
+              borderRadius: '5px',
+              border: preventSleep
+                ? '1px solid rgba(245, 158, 11, 0.45)'
+                : '1px solid rgba(255, 255, 255, 0.12)',
+              backgroundColor: preventSleep
+                ? 'rgba(245, 158, 11, 0.15)'
+                : 'rgba(255, 255, 255, 0.04)',
+              color: preventSleep ? '#f59e0b' : '#94a3b8',
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              transition: 'all 0.15s',
+              boxShadow: preventSleep ? '0 0 8px rgba(245, 158, 11, 0.25)' : 'none',
+              flexShrink: 0
+            }}
+          >
+            <Coffee size={11} color={preventSleep ? '#f59e0b' : '#64748b'} />
+            <span>Run-When-Away {preventSleep ? 'ON' : 'OFF'}</span>
+          </button>
 
           {/* CWD Path Badge with 1-click copy */}
           {cwd && (
@@ -1866,11 +2284,20 @@ export default function TerminalPane({
           {/* Consolidated Actions Dropdown (Actions ▾) */}
           <div style={{ position: 'relative' }} ref={moreMenuRef}>
             <button
+              ref={moreMenuButtonRef}
               type="button"
               onClick={(e) => {
                 e.stopPropagation()
-                setShowMoreMenu(!showMoreMenu)
+                if (showMoreMenu) {
+                  setShowMoreMenu(false)
+                  setMoreMenuPos(null)
+                } else {
+                  setMoreMenuPos(computeMoreMenuPosition())
+                  setShowMoreMenu(true)
+                }
               }}
+              aria-expanded={showMoreMenu}
+              aria-haspopup="menu"
               title="Terminal actions, snippets, and tools"
               aria-label="Actions"
               style={{
@@ -1905,26 +2332,30 @@ export default function TerminalPane({
               <ChevronDown size={9} />
             </button>
 
-            {showMoreMenu && (
-              <div
-                style={{
-                  position: 'absolute',
-                  top: 'calc(100% + 4px)',
-                  right: 0,
-                  backgroundColor: '#161922',
-                  border: '1px solid rgba(117, 157, 255, 0.35)',
-                  borderRadius: '8px',
-                  padding: '6px',
-                  boxShadow: '0 12px 32px rgba(0,0,0,0.85)',
-                  zIndex: 2000,
-                  minWidth: '220px',
-                  maxHeight: '480px',
-                  overflowY: 'auto',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '2px'
-                }}
-              >
+            {showMoreMenu &&
+              moreMenuPos &&
+              createPortal(
+                <div
+                  ref={moreMenuPortalRef}
+                  role="menu"
+                  style={{
+                    position: 'fixed',
+                    top: moreMenuPos.top,
+                    left: moreMenuPos.left,
+                    backgroundColor: '#161922',
+                    border: '1px solid rgba(117, 157, 255, 0.35)',
+                    borderRadius: '8px',
+                    padding: '6px',
+                    boxShadow: '0 12px 32px rgba(0,0,0,0.85)',
+                    zIndex: 99999,
+                    minWidth: '220px',
+                    maxHeight: 'min(420px, 60vh)',
+                    overflowY: 'auto',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '2px'
+                  }}
+                >
                 {/* Section: Session Control */}
                 <div
                   style={{
@@ -2622,8 +3053,9 @@ export default function TerminalPane({
                     <Globe size={11} color="#8baeff" /> {label}
                   </button>
                 ))}
-              </div>
-            )}
+              </div>,
+                document.body
+              )}
           </div>
 
           {/* Provider Badge */}
@@ -2645,8 +3077,19 @@ export default function TerminalPane({
           {/* In-Pane Split Button (Right/Below unified) */}
           {(onSplitRight || onSplitDown) && (
             <button
+              ref={splitButtonRef}
               className="pane-split-button"
-              onClick={() => setShowSplitMenu(showSplitMenu ? null : 'right')}
+              onClick={() => {
+                if (showSplitMenu) {
+                  setShowSplitMenu(null)
+                  setSplitMenuPos(null)
+                } else {
+                  setSplitMenuPos(computeSplitMenuPosition())
+                  setShowSplitMenu('right')
+                }
+              }}
+              aria-expanded={Boolean(showSplitMenu)}
+              aria-haspopup="menu"
               title="Split terminal side-by-side or stacked"
               style={{
                 background: showSplitMenu ? 'rgba(117,157,255,0.2)' : 'rgba(255,255,255,0.05)',
@@ -2670,25 +3113,31 @@ export default function TerminalPane({
           )}
 
           {/* Split Dropdown Popup */}
-          {showSplitMenu && (
-            <div
-              style={{
-                position: 'absolute',
-                top: '26px',
-                right: '40px',
-                backgroundColor: 'rgba(18, 18, 24, 0.98)',
-                backdropFilter: 'blur(16px)',
-                border: '1px solid rgba(117, 157, 255, 0.4)',
-                boxShadow: '0 12px 30px rgba(0,0,0,0.8), 0 0 16px rgba(117,157,255,0.15)',
-                borderRadius: '8px',
-                padding: '6px',
-                zIndex: 9999,
-                width: '220px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '4px'
-              }}
-            >
+          {showSplitMenu &&
+            splitMenuPos &&
+            createPortal(
+              <div
+                ref={splitMenuPortalRef}
+                role="menu"
+                style={{
+                  position: 'fixed',
+                  top: splitMenuPos.top,
+                  left: splitMenuPos.left,
+                  backgroundColor: 'rgba(18, 18, 24, 0.98)',
+                  backdropFilter: 'blur(16px)',
+                  border: '1px solid rgba(117, 157, 255, 0.4)',
+                  boxShadow: '0 12px 30px rgba(0,0,0,0.8), 0 0 16px rgba(117,157,255,0.15)',
+                  borderRadius: '8px',
+                  padding: '6px',
+                  zIndex: 99999,
+                  width: '220px',
+                  maxHeight: 'min(380px, 55vh)',
+                  overflowY: 'auto',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px'
+                }}
+              >
               {/* Direction selector tabs */}
               <div
                 style={{
@@ -2964,8 +3413,9 @@ export default function TerminalPane({
                   </button>
                 </>
               )}
-            </div>
-          )}
+            </div>,
+              document.body
+            )}
 
           {/* Quick Font Size Toggle (Compact / Standard) */}
           <button
@@ -3052,14 +3502,16 @@ export default function TerminalPane({
       {showSpeakDock && (
         <div
           style={{
-            backgroundColor: '#161821',
-            borderBottom: '1px solid rgba(117, 157, 255, 0.35)',
+            backgroundColor: 'rgba(20, 24, 35, 0.96)',
+            backdropFilter: 'blur(16px)',
+            borderBottom: '1px solid rgba(139, 174, 255, 0.35)',
             padding: '8px 12px',
             display: 'flex',
             flexDirection: 'column',
             gap: '8px',
             zIndex: 15,
-            boxShadow: '0 4px 16px rgba(0,0,0,0.4)'
+            boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
+            animation: 'nexusModalSpringIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
           }}
         >
           <div
@@ -3071,13 +3523,26 @@ export default function TerminalPane({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '2px', height: '14px' }}>
+                {[0.2, 0.7, 1.1, 0.5].map((delay, idx) => (
+                  <span
+                    key={idx}
+                    style={{
+                      width: '2px',
+                      backgroundColor: '#8baeff',
+                      borderRadius: '1px',
+                      animation: `soundWave 1.2s ease-in-out infinite ${delay}s`
+                    }}
+                  />
+                ))}
+              </div>
               <MessageSquareQuote size={13} color="#8baeff" />
               <span style={{ fontSize: '11px', fontWeight: 700, color: '#8baeff' }}>
                 Speak to Session:
               </span>
               {otherTerminals.length > 0 ? (
                 <select
-                  value={targetTerminalId}
+                  value={effectiveTargetTerminalId}
                   onChange={(e) => setTargetTerminalId(e.target.value)}
                   style={{
                     backgroundColor: '#202430',
@@ -3090,11 +3555,15 @@ export default function TerminalPane({
                     cursor: 'pointer'
                   }}
                 >
-                  {otherTerminals.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name} ({t.cwd.split('/').pop() || t.cwd})
-                    </option>
-                  ))}
+                  {otherTerminals.map((t) => {
+                    const acc = state.aiAccounts.find((a) => a.id === t.accountId)
+                    const accBadge = acc ? ` · ${acc.name}` : ''
+                    return (
+                      <option key={t.id} value={t.id}>
+                        {t.name}{accBadge} ({t.cwd.split('/').pop() || t.cwd})
+                      </option>
+                    )
+                  })}
                 </select>
               ) : (
                 <span style={{ fontSize: '11px', color: '#888', fontStyle: 'italic' }}>
@@ -3193,7 +3662,7 @@ export default function TerminalPane({
             <button
               type="button"
               onClick={() => void handleSendSpeak()}
-              disabled={!speakMessage.trim() || !targetTerminalId}
+              disabled={!speakMessage.trim() || !effectiveTargetTerminalId}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -3202,14 +3671,14 @@ export default function TerminalPane({
                 padding: '0 14px',
                 borderRadius: '5px',
                 backgroundColor:
-                  speakMessage.trim() && targetTerminalId
+                  speakMessage.trim() && effectiveTargetTerminalId
                     ? '#3b82f6'
                     : 'rgba(255,255,255,0.06)',
                 border: 'none',
-                color: speakMessage.trim() && targetTerminalId ? '#fff' : '#666',
+                color: speakMessage.trim() && effectiveTargetTerminalId ? '#fff' : '#666',
                 fontSize: '11px',
                 fontWeight: 600,
-                cursor: speakMessage.trim() && targetTerminalId ? 'pointer' : 'not-allowed',
+                cursor: speakMessage.trim() && effectiveTargetTerminalId ? 'pointer' : 'not-allowed',
                 transition: 'all 0.15s'
               }}
             >
@@ -3266,28 +3735,32 @@ export default function TerminalPane({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            {(autoApprove || autoEnter) && (
+              <span
+                style={{
+                  fontSize: '11.5px',
+                  color: autoEnter ? '#38bdf8' : '#10b981',
+                  fontWeight: 600,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  backgroundColor: autoEnter
+                    ? 'rgba(56, 189, 248, 0.12)'
+                    : 'rgba(16, 185, 129, 0.12)',
+                  padding: '3px 8px',
+                  borderRadius: '4px',
+                  border: autoEnter
+                    ? '1px solid rgba(56, 189, 248, 0.3)'
+                    : '1px solid rgba(16, 185, 129, 0.3)'
+                }}
+              >
+                {autoEnter ? <CornerDownLeft size={12} /> : <Zap size={12} />}
+                <span>{autoEnter ? 'Auto-entering...' : 'Auto-approving...'}</span>
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => {
-                manualActionTimestampRef.current = Date.now()
-                stdoutBufferRef.current = ''
-                window.electron.ipcRenderer.send('pty-write', id, 'y\r')
-                termInstanceRef.current?.focus()
-                setAgentDetection({
-                  status: 'working',
-                  promptQuestion: undefined,
-                  lastActiveAt: Date.now()
-                })
-                dispatch({
-                  type: 'UPDATE_TERMINAL_AGENT_STATE',
-                  id,
-                  agentState: {
-                    status: 'working',
-                    promptQuestion: undefined,
-                    lastActiveAt: Date.now()
-                  }
-                })
-              }}
+              onClick={() => executeApproval(false)}
               title="Send 'y' and Enter to approve (Instant execution)"
               style={{
                 display: 'flex',
@@ -3308,26 +3781,27 @@ export default function TerminalPane({
             </button>
             <button
               type="button"
-              onClick={() => {
-                manualActionTimestampRef.current = Date.now()
-                stdoutBufferRef.current = ''
-                window.electron.ipcRenderer.send('pty-write', id, 'n\r')
-                termInstanceRef.current?.focus()
-                setAgentDetection({
-                  status: 'idle',
-                  promptQuestion: undefined,
-                  lastActiveAt: Date.now()
-                })
-                dispatch({
-                  type: 'UPDATE_TERMINAL_AGENT_STATE',
-                  id,
-                  agentState: {
-                    status: 'idle',
-                    promptQuestion: undefined,
-                    lastActiveAt: Date.now()
-                  }
-                })
+              onClick={() => executeEnter(false)}
+              title="Send Enter (↵) to accept default or confirm prompt"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '5px',
+                padding: '4px 12px',
+                backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                border: '1px solid rgba(56, 189, 248, 0.5)',
+                color: '#38bdf8',
+                borderRadius: '5px',
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer'
               }}
+            >
+              ↵ Enter
+            </button>
+            <button
+              type="button"
+              onClick={() => executeDeny()}
               title="Send 'n' and Enter to deny"
               style={{
                 display: 'flex',
@@ -3344,42 +3818,6 @@ export default function TerminalPane({
               }}
             >
               ✕ Deny (n)
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                manualActionTimestampRef.current = Date.now()
-                stdoutBufferRef.current = ''
-                window.electron.ipcRenderer.send('pty-write', id, '\r')
-                termInstanceRef.current?.focus()
-                setAgentDetection((prev) => ({
-                  ...prev,
-                  status: 'working',
-                  promptQuestion: undefined
-                }))
-                dispatch({
-                  type: 'UPDATE_TERMINAL_AGENT_STATE',
-                  id,
-                  agentState: {
-                    status: 'working',
-                    promptQuestion: undefined,
-                    lastActiveAt: Date.now()
-                  }
-                })
-              }}
-              title="Send Enter (↵)"
-              style={{
-                padding: '4px 10px',
-                backgroundColor: 'rgba(255, 255, 255, 0.08)',
-                border: '1px solid rgba(255, 255, 255, 0.18)',
-                color: '#eee',
-                borderRadius: '5px',
-                fontSize: '12px',
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
-            >
-              ↵ Enter
             </button>
           </div>
         </div>
@@ -3728,7 +4166,7 @@ export default function TerminalPane({
                   marginBottom: '4px'
                 }}
               >
-                Close session "{name}"?
+                Close session &quot;{name}&quot;?
               </div>
               <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.45 }}>
                 Any active running processes, agent commands, or background tasks will be terminated.

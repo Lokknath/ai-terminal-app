@@ -12,8 +12,13 @@ export default function DevPortManagerModal({
   isOpen,
   onClose
 }: DevPortManagerModalProps): JSX.Element | null {
+  if (!isOpen) return null
+  return <DevPortManagerDialog onClose={onClose} />
+}
+
+function DevPortManagerDialog({ onClose }: { onClose: () => void }): JSX.Element {
   const [ports, setPorts] = useState<ListeningPort[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [killedPids, setKilledPids] = useState<Record<number, boolean>>({})
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
@@ -34,14 +39,22 @@ export default function DevPortManagerModal({
   }, [])
 
   useEffect(() => {
-    if (isOpen) {
-      refreshPorts()
-      setKilledPids({})
-      setStatusMessage(null)
+    let active = true
+    window.api
+      .getListeningPorts()
+      .then((data) => {
+        if (active) setPorts(data)
+      })
+      .catch((err) => {
+        console.error('Failed to fetch listening ports:', err)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
     }
-  }, [isOpen, refreshPorts])
-
-  if (!isOpen) return null
+  }, [])
 
   const handleKill = async (port: ListeningPort): Promise<void> => {
     try {

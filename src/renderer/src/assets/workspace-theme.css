@@ -1716,6 +1716,10 @@ html.macos .app-header {
     min-height: 28px;
     overflow-x: auto !important;
   }
+
+  .terminal-pane-header > div:first-child.terminal-header-menu-open {
+    overflow: visible !important;
+  }
   .terminal-pane-header > div:first-child > span:first-of-type {
     position: sticky;
     left: 0;

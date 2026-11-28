@@ -9,7 +9,9 @@ import {
   nativeTheme,
   powerSaveBlocker,
   powerMonitor,
-  Notification
+  Notification,
+  Tray,
+  nativeImage
 } from 'electron'
 import { join } from 'path'
 import fs from 'fs'
@@ -22,6 +24,13 @@ import { initFileManager } from './file-manager'
 import { initApiClient } from './api-client'
 import { startOAuthServer, stopOAuthServer } from './oauth-server'
 import { initDevToolsManager } from './dev-tools-manager'
+import { initUserDataStore } from './user-data-store'
+import {
+  initClipboardManager,
+  recordClip,
+  pauseClipboardPolling,
+  resumeClipboardPolling
+} from './clipboard-manager'
 
 // Prevent silent crashes on unhandled errors
 process.on('uncaughtException', (error) => {
@@ -31,22 +40,24 @@ process.on('unhandledRejection', (reason) => {
   console.error('[Main Process Unhandled Rejection]', reason)
 })
 
+let terminalShutdownStarted = false
 let powerBlockerId: number | null = null
 export function updatePowerSaveBlocker(enable: boolean): boolean {
   try {
     if (enable) {
       if (powerBlockerId === null || !powerSaveBlocker.isStarted(powerBlockerId)) {
-        powerBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+        // Use prevent-app-suspension so background agents stay alive without forcing display power drain.
+        powerBlockerId = powerSaveBlocker.start('prevent-app-suspension')
       }
-      return true
-    } else {
-      if (powerBlockerId !== null && powerSaveBlocker.isStarted(powerBlockerId)) {
-        powerSaveBlocker.stop(powerBlockerId)
-        powerBlockerId = null
-      }
-      return false
+      return powerBlockerId !== null && powerSaveBlocker.isStarted(powerBlockerId)
     }
+    if (powerBlockerId !== null && powerSaveBlocker.isStarted(powerBlockerId)) {
+      powerSaveBlocker.stop(powerBlockerId)
+    }
+    powerBlockerId = null
+    return false
   } catch {
+    powerBlockerId = null
     return false
   }
 }
@@ -149,15 +160,35 @@ function cleanStaleSingletonLocks(): void {
   }
 }
 
-// Disable blink features that flag automated environments (e.g. navigator.webdriver)
-app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
 // Prevent GPU process crashes from tearing down the application
 app.commandLine.appendSwitch('disable-gpu-process-crash-limit')
 // Prevent unnecessary background renderer Mach port contention
 app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess')
 
-export const CHROME_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36'
+function getPlatformClientHints(): { userAgent: string; secChPlatform: string } {
+  if (process.platform === 'win32') {
+    return {
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+      secChPlatform: '"Windows"'
+    }
+  }
+  if (process.platform === 'linux') {
+    return {
+      userAgent:
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+      secChPlatform: '"Linux"'
+    }
+  }
+  return {
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+    secChPlatform: '"macOS"'
+  }
+}
+
+const PLATFORM_HINTS = getPlatformClientHints()
+export const CHROME_USER_AGENT = PLATFORM_HINTS.userAgent
 
 export const FIREFOX_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0'
@@ -177,27 +208,41 @@ async function openSafeExternal(url: string): Promise<boolean> {
   return false
 }
 
-function ensureKeychainCompatibility(): void {
-  if (process.platform !== 'darwin') return
+function pruneClipboardTempImages(): void {
   try {
-    const keychainsDir = join(app.getPath('home'), 'Library', 'Keychains')
-    const modernDb = join(keychainsDir, 'login.keychain-db')
-    const legacyDb = join(keychainsDir, 'login.keychain')
-    if (fs.existsSync(modernDb) && !fs.existsSync(legacyDb)) {
-      try {
-        fs.symlinkSync('login.keychain-db', legacyDb)
-        console.log('[Keychain] Created compatibility symlink login.keychain -> login.keychain-db')
-      } catch (linkErr) {
-        console.warn('[Keychain] Could not link login.keychain:', linkErr)
+    const imageDir = join(app.getPath('temp'), 'nexus-clipboard-images')
+    if (!fs.existsSync(imageDir)) return
+    const cutoff = Date.now() - 7 * 24 * 60 * 60_000
+    const files = fs
+      .readdirSync(imageDir)
+      .map((name) => {
+        const fullPath = join(imageDir, name)
+        try {
+          const stat = fs.statSync(fullPath)
+          return stat.isFile() ? { fullPath, mtimeMs: stat.mtimeMs } : null
+        } catch {
+          return null
+        }
+      })
+      .filter((item): item is { fullPath: string; mtimeMs: number } => item !== null)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+    for (let i = 0; i < files.length; i++) {
+      if (i >= 50 || files[i].mtimeMs < cutoff) {
+        try {
+          fs.unlinkSync(files[i].fullPath)
+        } catch {
+          /* ignore */
+        }
       }
     }
-  } catch (err) {
-    console.warn('[Keychain] Keychain check skipped:', err)
+  } catch {
+    /* ignore */
   }
 }
 
 cleanStaleSingletonLocks()
-ensureKeychainCompatibility()
+pruneClipboardTempImages()
 
 let mainWindowRef: BrowserWindow | null = null
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
@@ -356,7 +401,69 @@ function setupApplicationMenu(): void {
   Menu.setApplicationMenu(menu)
 }
 
+let appTray: Tray | null = null
+
+function setupSystemTray(): void {
+  try {
+    const iconPath = join(__dirname, '../../resources/icon.png')
+    if (!fs.existsSync(iconPath)) return
+    const image = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+    appTray = new Tray(image)
+    appTray.setToolTip('Nexus Workspace (Running in background)')
+
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'Open Nexus Workspace',
+        click: (): void => {
+          if (mainWindowRef && !mainWindowRef.isDestroyed()) {
+            if (mainWindowRef.isMinimized()) mainWindowRef.restore()
+            mainWindowRef.show()
+            mainWindowRef.focus()
+          } else {
+            createWindow()
+          }
+        }
+      },
+      { type: 'separator' },
+      {
+        label: 'Background Session Active',
+        enabled: false
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit Nexus Workspace',
+        accelerator: 'CmdOrCtrl+Q',
+        click: (): void => {
+          terminalShutdownStarted = true
+          app.quit()
+        }
+      }
+    ])
+
+    appTray.setContextMenu(contextMenu)
+    appTray.on('click', () => {
+      if (mainWindowRef && !mainWindowRef.isDestroyed()) {
+        if (mainWindowRef.isVisible()) {
+          mainWindowRef.focus()
+        } else {
+          if (mainWindowRef.isMinimized()) mainWindowRef.restore()
+          mainWindowRef.show()
+          mainWindowRef.focus()
+        }
+      } else {
+        createWindow()
+      }
+    })
+  } catch (err) {
+    console.warn('[Tray] Failed to initialize tray:', err)
+  }
+}
+
+const configuredSessions = new WeakSet<Electron.Session>()
+
 function setupSession(ses: Electron.Session): void {
+  if (configuredSessions.has(ses)) return
+  configuredSessions.add(ses)
   ses.setUserAgent(CHROME_USER_AGENT)
   try {
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
@@ -364,12 +471,44 @@ function setupSession(ses: Electron.Session): void {
       headers['User-Agent'] = CHROME_USER_AGENT
       headers['Sec-CH-UA'] = '"Chromium";v="133", "Google Chrome";v="133", "Not?A_Brand";v="99"'
       headers['Sec-CH-UA-Mobile'] = '?0'
-      headers['Sec-CH-UA-Platform'] = '"macOS"'
+      headers['Sec-CH-UA-Platform'] = PLATFORM_HINTS.secChPlatform
       delete headers['Sec-CH-UA-Model']
       callback({ cancel: false, requestHeaders: headers })
     })
   } catch {
     /* session header hook already attached */
+  }
+}
+
+const AUTH_POPUP_HOST_SUFFIXES = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'appleid.apple.com',
+  'auth.openai.com',
+  'chatgpt.com',
+  'claude.ai',
+  'anthropic.com',
+  'auth0.com',
+  'login.live.com',
+  'login.microsoftonline.com',
+  'github.com'
+]
+
+function isAllowedAuthPopupUrl(rawUrl: string): boolean {
+  const lower = rawUrl.trim().toLowerCase()
+  if (lower === 'about:blank') return true
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    if (host === 'github.com') {
+      return parsed.pathname.startsWith('/login') || parsed.pathname.startsWith('/sessions')
+    }
+    return AUTH_POPUP_HOST_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+    )
+  } catch {
+    return false
   }
 }
 
@@ -423,6 +562,14 @@ function createWindow(): BrowserWindow {
   const fallbackTimer = setTimeout(() => {
     showSafely()
   }, 1200)
+
+  // Herdr-Style Background Persistence: closing the window detaches/hides instead of killing agents
+  mainWindow.on('close', (event) => {
+    if (!terminalShutdownStarted) {
+      event.preventDefault()
+      mainWindow.hide()
+    }
+  })
 
   mainWindow.once('closed', () => {
     clearTimeout(fallbackTimer)
@@ -504,9 +651,10 @@ app.whenReady().then(() => {
   void startOAuthServer(() => mainWindowRef)
   // Setup macOS Application Menu with standard Edit roles (undo, redo, cut, copy, paste, selectAll)
   setupApplicationMenu()
+  setupSystemTray()
 
   // Set app user model id for windows
-  electronApp.setAppUserModelId('com.electron')
+  electronApp.setAppUserModelId('com.lokknath.ai-terminal-app')
 
   setupSession(session.defaultSession)
 
@@ -514,6 +662,26 @@ app.whenReady().then(() => {
   app.on('web-contents-created', (_event, contents) => {
     contents.setUserAgent(CHROME_USER_AGENT)
     setupSession(contents.session)
+
+    contents.on('will-attach-webview', (attachEvent, webPreferences, params) => {
+      // Never allow untrusted webview tags to attach custom preloads or Node access.
+      delete webPreferences.preload
+      webPreferences.nodeIntegration = false
+      webPreferences.nodeIntegrationInWorker = false
+      webPreferences.nodeIntegrationInSubFrames = false
+      webPreferences.contextIsolation = true
+      webPreferences.sandbox = true
+      if (params.src) {
+        try {
+          const parsed = new URL(params.src)
+          if (!['http:', 'https:', 'about:'].includes(parsed.protocol)) {
+            attachEvent.preventDefault()
+          }
+        } catch {
+          attachEvent.preventDefault()
+        }
+      }
+    })
 
     // Universal right-click context menu (Cut, Copy, Paste, Select All)
     contents.on('context-menu', (_e, params) => {
@@ -534,8 +702,8 @@ app.whenReady().then(() => {
     // Handle webviews and popup child windows
     if (contents.getType() === 'webview' || contents.getType() === 'window') {
       contents.setWindowOpenHandler((details) => {
-        const url = details.url.toLowerCase()
-        if (url !== 'about:blank') {
+        const lower = details.url.toLowerCase()
+        if (lower !== 'about:blank') {
           try {
             if (!['http:', 'https:'].includes(new URL(details.url).protocol)) {
               return { action: 'deny' }
@@ -544,25 +712,8 @@ app.whenReady().then(() => {
             return { action: 'deny' }
           }
         }
-        const isAuthPopup =
-          (details.disposition as string) === 'new-popup' ||
-          details.disposition === 'new-window' ||
-          details.disposition === 'default' ||
-          url.includes('accounts.google.com') ||
-          url.includes('google.com/accounts') ||
-          url.includes('appleid.apple.com') ||
-          url.includes('auth.openai.com') ||
-          url.includes('auth0.com') ||
-          url.includes('claude.ai') ||
-          url.includes('anthropic.com') ||
-          url.includes('login.live.com') ||
-          url.includes('login.microsoftonline.com') ||
-          url.includes('github.com/login') ||
-          url.includes('chatgpt.com') ||
-          url.includes('accounts.youtube.com') ||
-          url === 'about:blank'
 
-        if (isAuthPopup) {
+        if (isAllowedAuthPopupUrl(details.url)) {
           return {
             action: 'allow',
             overrideBrowserWindowOptions: {
@@ -570,7 +721,7 @@ app.whenReady().then(() => {
               height: 760,
               show: true,
               autoHideMenuBar: true,
-              title: 'Sign In with Google / AI Login',
+              title: 'Sign In - Nexus',
               webPreferences: {
                 nodeIntegration: false,
                 contextIsolation: true,
@@ -601,9 +752,9 @@ app.whenReady().then(() => {
   )
 
   // Clipboard IPC handlers for seamless token and image paste
-  ipcMain.handle('read-clipboard-text', () => {
+  ipcMain.handle('read-clipboard-text', async () => {
     try {
-      const text = clipboard.readText()
+      const text = await clipboard.readText()
       return typeof text === 'string' ? text : ''
     } catch {
       return ''
@@ -613,6 +764,7 @@ app.whenReady().then(() => {
     if (typeof text === 'string') {
       try {
         clipboard.writeText(text)
+        recordClip(text)
       } catch {
         // ignore
       }
@@ -621,6 +773,7 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('read-clipboard-image', async () => {
     try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const raw = clipboard as any
       // 1. Try legacy/standard Electron synchronous readImage
       if (typeof raw.readImage === 'function') {
@@ -639,6 +792,7 @@ app.whenReady().then(() => {
         for (const item of items) {
           const imageType = item.types.find((t) => t.startsWith('image/'))
           if (imageType) {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const blob: any = await item.getType(imageType)
             if (blob && typeof blob.arrayBuffer === 'function') {
               const arrayBuffer = await blob.arrayBuffer()
@@ -686,13 +840,19 @@ app.whenReady().then(() => {
     return powerBlockerId !== null && powerSaveBlocker.isStarted(powerBlockerId)
   })
 
-  // System suspend/resume events — notify renderer to reconnect terminals on wake
+  // System suspend/resume events — notify renderer to reconnect terminals on wake (debounced to avoid duplicate fire on wake+unlock)
+  let lastResumeTimestamp = 0
   const notifyResume = (): void => {
+    resumeClipboardPolling()
+    const now = Date.now()
+    if (now - lastResumeTimestamp < 2500) return
+    lastResumeTimestamp = now
     if (mainWindowRef && !mainWindowRef.isDestroyed()) {
       mainWindowRef.webContents.send('system-resume')
     }
   }
   const notifySuspend = (): void => {
+    pauseClipboardPolling()
     if (mainWindowRef && !mainWindowRef.isDestroyed()) {
       mainWindowRef.webContents.send('system-suspend')
     }
@@ -730,12 +890,14 @@ app.whenReady().then(() => {
   )
 
   const mainWindow = createWindow()
+  initUserDataStore()
   initPtyManager()
   initAgentRegistry()
   initAccountManager()
   initFileManager(mainWindow)
   initApiClient()
   initDevToolsManager()
+  initClipboardManager()
 
   // Graceful App Restart & Clean Quit IPC handlers
   ipcMain.handle('app-restart', () => {
@@ -772,7 +934,6 @@ app.on('window-all-closed', () => {
   }
 })
 
-let terminalShutdownStarted = false
 app.on('before-quit', (event) => {
   event.preventDefault()
   if (terminalShutdownStarted) return

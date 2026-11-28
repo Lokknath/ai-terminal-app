@@ -52,9 +52,8 @@ function validate(input: ApiRequestInput): ApiRequestInput {
   const url = parseHttpUrl(input.url.trim())
   const body = typeof input.body === 'string' ? input.body : ''
   if (Buffer.byteLength(body) > maxBodyBytes) throw new Error('Request body exceeds 2 MB.')
-  if ((method === 'GET' || method === 'HEAD') && body) {
-    throw new Error(`${method} requests cannot include a body.`)
-  }
+  // Safely omit body for GET and HEAD requests rather than throwing validation error
+  const sanitizedBody = method === 'GET' || method === 'HEAD' ? '' : body
   if (!input.headers || typeof input.headers !== 'object' || Array.isArray(input.headers)) {
     throw new Error('Headers must be key-value pairs.')
   }
@@ -83,11 +82,26 @@ function validate(input: ApiRequestInput): ApiRequestInput {
       throw new Error(`Invalid header name: ${trimmedName}`)
     }
     // Strip control characters outside printable range to avoid Node ERR_INVALID_CHAR
+    // eslint-disable-next-line no-control-regex
     const sanitizedValue = value.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     headers[trimmedName] = sanitizedValue
   }
 
-  return { id: input.id, method, url: url.toString(), headers, body }
+  // Auto-detect JSON Content-Type if omitted and body is valid JSON
+  const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')
+  if (!hasContentType && sanitizedBody.trim()) {
+    const firstChar = sanitizedBody.trim()[0]
+    if (firstChar === '{' || firstChar === '[') {
+      try {
+        JSON.parse(sanitizedBody)
+        headers['Content-Type'] = 'application/json'
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return { id: input.id, method, url: url.toString(), headers, body: sanitizedBody }
 }
 
 interface NodeResponse {
@@ -118,7 +132,11 @@ function executeNodeRequest(
       // Set default User-Agent if not provided
       if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'user-agent')) {
         reqHeaders['User-Agent'] =
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36'
+          process.platform === 'win32'
+            ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36'
+            : process.platform === 'linux'
+              ? 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36'
+              : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36'
       }
 
       // Add Accept-Encoding for automated decompression
@@ -130,13 +148,27 @@ function executeNodeRequest(
         reqHeaders['Content-Length'] = String(Buffer.byteLength(body))
       }
 
+      const isLocalHost =
+        parsedUrl.hostname === 'localhost' ||
+        parsedUrl.hostname === '127.0.0.1' ||
+        parsedUrl.hostname === '::1' ||
+        parsedUrl.hostname.startsWith('192.168.') ||
+        parsedUrl.hostname.startsWith('10.') ||
+        parsedUrl.hostname.endsWith('.local')
+
+      const reqOptions: https.RequestOptions = {
+        method,
+        headers: reqHeaders,
+        signal: controller.signal
+      }
+
+      if (isHttps && isLocalHost) {
+        reqOptions.rejectUnauthorized = false
+      }
+
       const req = client.request(
         parsedUrl,
-        {
-          method,
-          headers: reqHeaders,
-          signal: controller.signal
-        },
+        reqOptions,
         (res) => {
           const rawHeaders = res.headers
           const outHeaders: Record<string, string> = {}
@@ -212,21 +244,14 @@ function executeNodeRequest(
             })
           })
 
-          stream.on('error', (err) => {
-            if (chunks.length > 0) {
-              // Partial response received before error
-              const fullBody = Buffer.concat(chunks).toString('utf8')
-              resolve({
-                status: res.statusCode || 200,
-                statusText: res.statusMessage || 'OK',
-                headers: outHeaders,
-                body: fullBody,
-                sizeBytes: totalBytes,
-                truncated: true
-              })
-            } else {
+          if (stream !== res) {
+            res.on('error', (err) => {
               reject(err)
-            }
+            })
+          }
+
+          stream.on('error', (err) => {
+            reject(err)
           })
         }
       )
@@ -281,11 +306,7 @@ export function initApiClient(): void {
               // Show an invalid or non-HTTP Location instead of following it.
             }
 
-            if (
-              next &&
-              (next.origin === new URL(currentUrl).origin ||
-                next.hostname === new URL(currentUrl).hostname)
-            ) {
+            if (next) {
               if (redirect === 5) throw new Error('Too many redirects (maximum 5).')
               if (
                 res.status === 303 ||
@@ -294,6 +315,17 @@ export function initApiClient(): void {
                 method = 'GET'
                 body = ''
               }
+
+              // Strip sensitive authentication credentials if crossing to a different origin
+              if (next.origin !== new URL(currentUrl).origin) {
+                delete headers['Authorization']
+                delete headers['authorization']
+                delete headers['Cookie']
+                delete headers['cookie']
+                delete headers['Proxy-Authorization']
+                delete headers['proxy-authorization']
+              }
+
               currentUrl = next.toString()
               continue
             }

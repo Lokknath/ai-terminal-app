@@ -33,6 +33,11 @@ function SwarmTerminalCard({
     window.electron.ipcRenderer.send('pty-write', terminal.id, 'y\r')
   }
 
+  const handleEnter = (e: React.MouseEvent): void => {
+    e.stopPropagation()
+    window.electron.ipcRenderer.send('pty-write', terminal.id, '\r')
+  }
+
   const handleDeny = (e: React.MouseEvent): void => {
     e.stopPropagation()
     window.electron.ipcRenderer.send('pty-write', terminal.id, 'n\r')
@@ -40,10 +45,13 @@ function SwarmTerminalCard({
 
   const copyCwd = (e: React.MouseEvent): void => {
     e.stopPropagation()
-    navigator.clipboard.writeText(terminal.cwd || '~').then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
+    void window.api
+      .writeClipboardText(terminal.cwd || '~')
+      .then(() => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      })
+      .catch(() => {})
   }
 
   const statusColor = isWaiting ? '#f59e0b' : isWorking ? '#10b981' : isDone ? '#38bdf8' : '#94a3b8'
@@ -164,6 +172,19 @@ function SwarmTerminalCard({
               title="Send 'y' approval"
             >
               Approve (y)
+            </button>
+            <button
+              type="button"
+              onClick={handleEnter}
+              style={{
+                backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                borderColor: 'rgba(56, 189, 248, 0.5)',
+                color: '#38bdf8',
+                fontWeight: 600
+              }}
+              title="Send Enter (↵)"
+            >
+              ↵ Enter
             </button>
             <button
               type="button"

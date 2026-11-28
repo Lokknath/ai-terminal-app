@@ -31,7 +31,7 @@ interface NewPanelModalProps {
     customEnv?: Record<string, string>
   ) => void
   onOpenFolderPicker: (title: string, onSelect: (path: string) => void) => void
-  onNewWebChat: (url: string, title: string, partition?: string) => void
+  onNewWebChat: (url: string, title: string, partition?: string, accountId?: string) => void
   onLaunchCLI: (
     command: string,
     name: string,
@@ -96,14 +96,15 @@ export default function NewPanelModal({
       style={{
         position: 'fixed',
         inset: 0,
-        backgroundColor: 'rgba(5, 5, 8, 0.78)',
+        backgroundColor: 'rgba(5, 7, 12, 0.75)',
         backdropFilter: 'blur(16px)',
         WebkitBackdropFilter: 'blur(16px)',
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'flex-start',
         paddingTop: '8vh',
-        zIndex: 100000
+        zIndex: 100000,
+        animation: 'nexusFadeIn 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose()
@@ -116,16 +117,17 @@ export default function NewPanelModal({
         aria-modal="true"
         aria-label="Create a new pane"
         style={{
-          width: '700px',
+          width: '720px',
           maxWidth: '92vw',
           maxHeight: '84vh',
-          backgroundColor: 'rgba(18, 18, 24, 0.98)',
+          backgroundColor: '#0f121a',
           borderRadius: '16px',
-          border: '1px solid rgba(117, 157, 255, 0.35)',
-          boxShadow: '0 24px 70px rgba(0, 0, 0, 0.9), 0 0 35px rgba(117, 157, 255, 0.15)',
+          border: '1px solid rgba(139, 174, 255, 0.32)',
+          boxShadow: '0 24px 70px rgba(0, 0, 0, 0.85), 0 0 35px rgba(139, 174, 255, 0.15)',
           overflow: 'hidden',
           display: 'flex',
-          flexDirection: 'column'
+          flexDirection: 'column',
+          animation: 'nexusModalSpringIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
         }}
       >
         {/* Header with Search Input & Settings shortcut */}
@@ -264,7 +266,14 @@ export default function NewPanelModal({
             filterMatch('shell') ||
             filterMatch('folder') ||
             filterMatch('directory') ||
-            filterMatch('account')) && (
+            filterMatch('account') ||
+            state.aiAccounts.some(
+              (acc) =>
+                filterMatch(acc.name) ||
+                filterMatch(acc.providerId) ||
+                filterMatch(acc.cliConfigDir || '') ||
+                filterMatch(acc.googleEmail || '')
+            )) && (
             <div style={{ marginBottom: '22px' }}>
               <div
                 style={{
@@ -398,75 +407,19 @@ export default function NewPanelModal({
                   </div>
                 </button>
 
-                {/* Launch Agent in Folder */}
-                <button
-                  onClick={() => {
-                    const firstAgent = state.aiAccounts[0]
-                    if (firstAgent) {
-                      const cmd = getProviderCliCommand(firstAgent.providerId)
-                      onOpenFolderPicker(
-                        `Select Working Directory for ${firstAgent.name} (${cmd})`,
-                        (folder) =>
-                          onNewTerminal(
-                            folder,
-                            `${firstAgent.name} (${cmd})`,
-                            cmd,
-                            firstAgent.providerId,
-                            firstAgent.id,
-                            getAccountEnv(firstAgent)
-                          )
-                      )
-                    } else {
-                      onOpenFolderPicker('Select Directory for Terminal', (folder) =>
-                        onNewTerminal(folder)
-                      )
-                    }
-                    onClose()
-                  }}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '12px',
-                    padding: '10px 14px',
-                    backgroundColor: 'rgba(117, 157, 255, 0.06)',
-                    border: '1px solid rgba(117, 157, 255, 0.25)',
-                    borderRadius: '10px',
-                    color: '#8baeff',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    transition: 'all 0.15s'
-                  }}
-                  onMouseOver={(e) => {
-                    e.currentTarget.style.backgroundColor = 'rgba(117, 157, 255, 0.15)'
-                    e.currentTarget.style.borderColor = '#8baeff'
-                  }}
-                  onMouseOut={(e) => {
-                    e.currentTarget.style.backgroundColor = 'rgba(117, 157, 255, 0.06)'
-                    e.currentTarget.style.borderColor = 'rgba(117, 157, 255, 0.25)'
-                  }}
-                >
-                  <div
-                    style={{
-                      padding: '8px',
-                      borderRadius: '8px',
-                      backgroundColor: 'rgba(117, 157, 255, 0.15)',
-                      display: 'flex'
-                    }}
-                  >
-                    <Sparkles size={16} color="#8baeff" />
-                  </div>
-                  <div>
-                    <div style={{ fontSize: '13px', fontWeight: 600, color: '#fff' }}>
-                      Launch Agent in Folder...
-                    </div>
-                    <div style={{ fontSize: '12px', color: '#a3afbd', marginTop: '2px' }}>
-                      Run AI coding agent with isolated profile in project folder
-                    </div>
-                  </div>
-                </button>
-
                 {/* Terminals pre-configured with Settings accounts */}
-                {state.aiAccounts.map((account) => {
+                {state.aiAccounts
+                  .filter(
+                    (account) =>
+                      filterMatch(account.name) ||
+                      filterMatch(account.providerId) ||
+                      filterMatch(account.cliConfigDir || '') ||
+                      filterMatch(account.googleEmail || '') ||
+                      filterMatch('terminal') ||
+                      filterMatch('shell') ||
+                      filterMatch('account')
+                  )
+                  .map((account) => {
                   const icon =
                     account.providerId === 'claude'
                       ? '🧠'
@@ -722,50 +675,6 @@ export default function NewPanelModal({
                         >
                           <Terminal size={11} /> Shell
                         </button>
-
-                        <button
-                          onClick={() => {
-                            onOpenFolderPicker(
-                              `Select Working Directory for ${account.name} Shell`,
-                              (folder) => {
-                                onNewTerminal(
-                                  folder,
-                                  `${account.name} (Shell)`,
-                                  undefined,
-                                  account.providerId,
-                                  account.id,
-                                  accountEnv
-                                )
-                              }
-                            )
-                            onClose()
-                          }}
-                          title={`Open shell in custom workspace folder with ${account.name} profile`}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            padding: '5px 8px',
-                            backgroundColor: 'rgba(76, 175, 80, 0.08)',
-                            border: '1px solid rgba(76, 175, 80, 0.25)',
-                            borderRadius: '6px',
-                            color: '#81c784',
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                            transition: 'all 0.12s'
-                          }}
-                          onMouseOver={(e) => {
-                            e.currentTarget.style.backgroundColor = 'rgba(76, 175, 80, 0.18)'
-                            e.currentTarget.style.borderColor = '#81c784'
-                          }}
-                          onMouseOut={(e) => {
-                            e.currentTarget.style.backgroundColor = 'rgba(76, 175, 80, 0.08)'
-                            e.currentTarget.style.borderColor = 'rgba(76, 175, 80, 0.25)'
-                          }}
-                        >
-                          <FolderOpen size={11} /> In Folder
-                        </button>
                       </div>
                     </div>
                   )
@@ -784,7 +693,14 @@ export default function NewPanelModal({
             filterMatch('claude') ||
             filterMatch('agy') ||
             filterMatch('antigravity') ||
-            filterMatch('gemini')) && (
+            filterMatch('gemini') ||
+            state.aiAccounts.some(
+              (acc) =>
+                filterMatch(acc.name) ||
+                filterMatch(acc.providerId) ||
+                filterMatch(acc.url) ||
+                filterMatch(acc.googleEmail || '')
+            )) && (
             <div style={{ marginBottom: '22px' }}>
               <div
                 style={{
@@ -873,16 +789,27 @@ export default function NewPanelModal({
                   gap: '10px'
                 }}
               >
-                {state.aiAccounts.map((account) => {
-                  return (
-                    <button
-                      type="button"
-                      className="new-panel-account-card"
-                      key={`web-${account.id}`}
-                      onClick={() => {
-                        onNewWebChat(account.url, account.name, account.partition)
-                        onClose()
-                      }}
+                {state.aiAccounts
+                  .filter(
+                    (account) =>
+                      filterMatch(account.name) ||
+                      filterMatch(account.providerId) ||
+                      filterMatch(account.url) ||
+                      filterMatch(account.googleEmail || '') ||
+                      filterMatch('account') ||
+                      filterMatch('web') ||
+                      filterMatch('browser')
+                  )
+                  .map((account) => {
+                    return (
+                      <button
+                        type="button"
+                        className="new-panel-account-card"
+                        key={`web-${account.id}`}
+                        onClick={() => {
+                          onNewWebChat(account.url, account.name, account.partition, account.id)
+                          onClose()
+                        }}
                       style={{
                         display: 'flex',
                         alignItems: 'center',

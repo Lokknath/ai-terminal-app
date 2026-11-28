@@ -35,6 +35,309 @@ function resolveEnv(customEnv?: Record<string, string>): Record<string, string> 
   return resolved
 }
 
+function safeSymlinkOrCopy(source: string, target: string, isDirectory: boolean): void {
+  try {
+    if (!fs.existsSync(source)) return
+    try {
+      const stat = fs.lstatSync(target)
+      if (stat) return // Target already exists or already symlinked
+    } catch {
+      // Target does not exist, proceed with creation
+    }
+
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    const symlinkType = isDirectory ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file'
+    fs.symlinkSync(source, target, symlinkType)
+  } catch {
+    // Fallback to copy if symlink creation is restricted
+    try {
+      if (isDirectory) {
+        fs.cpSync(source, target, { recursive: true, dereference: false })
+      } else {
+        fs.copyFileSync(source, target)
+      }
+    } catch {
+      /* ignore non-critical copy errors */
+    }
+  }
+}
+
+export function linkSharedProviderAssets(
+  provider: 'claude' | 'gemini' | 'chatgpt',
+  targetDir: string
+): void {
+  const home = os.homedir()
+  const resolvedTarget = path.resolve(targetDir)
+
+  if (provider === 'claude') {
+    const baseDir = path.join(home, '.claude')
+    if (!fs.existsSync(baseDir) || resolvedTarget === path.resolve(baseDir)) return
+
+    // Directories to share across all Claude subscriptions
+    const sharedDirs = [
+      'skills',
+      'plugins',
+      'rules',
+      'commands',
+      'agents',
+      'tools',
+      'mcp-servers'
+    ]
+    for (const dir of sharedDirs) {
+      const src = path.join(baseDir, dir)
+      const dst = path.join(resolvedTarget, dir)
+      safeSymlinkOrCopy(src, dst, true)
+    }
+
+    // Configuration and prompt files to share across Claude subscriptions
+    const sharedFiles = ['mcp.json', '.mcp.json', 'CLAUDE.md']
+    for (const file of sharedFiles) {
+      const src = path.join(baseDir, file)
+      const dst = path.join(resolvedTarget, file)
+      safeSymlinkOrCopy(src, dst, false)
+    }
+  } else if (provider === 'gemini') {
+    const baseCliDir = path.join(home, '.gemini', 'antigravity-cli')
+    const targetCliDir = resolvedTarget.endsWith('antigravity-cli')
+      ? resolvedTarget
+      : path.join(resolvedTarget, '.gemini', 'antigravity-cli')
+
+    if (fs.existsSync(baseCliDir) && path.resolve(targetCliDir) !== path.resolve(baseCliDir)) {
+      const sharedDirs = ['builtin', 'skills', 'rules', 'extensions', 'plugins', 'templates', 'mcp']
+      for (const dir of sharedDirs) {
+        const src = path.join(baseCliDir, dir)
+        const dst = path.join(targetCliDir, dir)
+        safeSymlinkOrCopy(src, dst, true)
+      }
+    }
+  } else if (provider === 'chatgpt') {
+    const baseDir = path.join(home, '.codex')
+    if (!fs.existsSync(baseDir) || resolvedTarget === path.resolve(baseDir)) return
+
+    const sharedDirs = ['skills', 'plugins', 'rules', 'memories']
+    for (const dir of sharedDirs) {
+      const src = path.join(baseDir, dir)
+      const dst = path.join(resolvedTarget, dir)
+      safeSymlinkOrCopy(src, dst, true)
+    }
+
+    safeSymlinkOrCopy(path.join(baseDir, 'models_cache.json'), path.join(resolvedTarget, 'models_cache.json'), false)
+    // Copy config.toml without keyring credential store so multiple Codex accounts stay isolated in CODEX_HOME/auth.json
+    const srcConfig = path.join(baseDir, 'config.toml')
+    const dstConfig = path.join(resolvedTarget, 'config.toml')
+    try {
+      let dstIsSymlink = false
+      try {
+        dstIsSymlink = fs.lstatSync(dstConfig).isSymbolicLink()
+      } catch {
+        dstIsSymlink = false
+      }
+      if (dstIsSymlink) {
+        fs.unlinkSync(dstConfig)
+      }
+      if (!fs.existsSync(dstConfig) && fs.existsSync(srcConfig)) {
+        fs.mkdirSync(resolvedTarget, { recursive: true })
+        const rawToml = fs.readFileSync(srcConfig, 'utf-8')
+        const sanitizedToml = rawToml.replace(/^\s*cli_auth_credentials_store\s*=.*$/gm, '').trimStart()
+        fs.writeFileSync(dstConfig, sanitizedToml, 'utf-8')
+      } else if (fs.existsSync(dstConfig)) {
+        const existingToml = fs.readFileSync(dstConfig, 'utf-8')
+        if (/^\s*cli_auth_credentials_store\s*=/m.test(existingToml)) {
+          const sanitizedToml = existingToml.replace(/^\s*cli_auth_credentials_store\s*=.*$/gm, '').trimStart()
+          fs.writeFileSync(dstConfig, sanitizedToml, 'utf-8')
+        }
+      }
+    } catch {
+      /* ignore non-critical config copy errors */
+    }
+  }
+}
+
+const NEXUS_SHIM_MARKER = '# NEXUS_ISOLATED_AGY_SHIM'
+
+function isNexusAgyShim(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile() || stat.size > 4096) return false
+    const content = fs.readFileSync(filePath, 'utf-8')
+    return content.includes(NEXUS_SHIM_MARKER) || content.includes('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1')
+  } catch {
+    return false
+  }
+}
+
+function findRealBinary(binaryName: string, searchDirs: string[]): string | null {
+  const isWin = process.platform === 'win32'
+  const candidates = isWin ? [`${binaryName}.exe`, `${binaryName}.cmd`, binaryName] : [binaryName]
+  for (const dir of searchDirs) {
+    if (!dir) continue
+    for (const candidate of candidates) {
+      const fullPath = path.join(dir, candidate)
+      try {
+        const stat = fs.statSync(fullPath)
+        if (stat.isFile()) {
+          // Skip shims generated by Nexus inside isolated profile dirs so arbitrary cliConfigDir paths never recurse
+          if (
+            isNexusAgyShim(fullPath) ||
+            (fullPath.includes(`${path.sep}.gemini-`) && fullPath.endsWith(`${path.sep}bin${path.sep}${candidate}`))
+          ) {
+            continue
+          }
+          return fullPath
+        }
+      } catch {
+        // not in this directory
+      }
+    }
+  }
+  return null
+}
+
+function shellQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`
+}
+
+function setupZshShimWrapper(profileRoot: string, shimBinDir: string): string | null {
+  try {
+    const zdotDir = path.join(profileRoot, '.nexus-zdotdir')
+    fs.mkdirSync(zdotDir, { recursive: true })
+    const prependSnippet =
+      'if [ -n "${NEXUS_AGY_BIN_DIR:-}" ]; then\n  export PATH="${NEXUS_AGY_BIN_DIR}:$PATH"\nfi\n'
+    const files: Array<{ name: string; extra?: string }> = [
+      { name: '.zshenv' },
+      { name: '.zprofile' },
+      { name: '.zshrc', extra: 'hash -r 2>/dev/null || true\n' },
+      { name: '.zlogin' }
+    ]
+    for (const { name, extra } of files) {
+      const target = path.join(zdotDir, name)
+      const content =
+        `# Nexus ZDOTDIR wrapper for isolated CLI PATH precedence (${shimBinDir})\n` +
+        `if [ -f "$HOME/${name}" ]; then\n  . "$HOME/${name}"\nfi\n` +
+        prependSnippet +
+        (extra || '')
+      fs.writeFileSync(target, content, { encoding: 'utf-8', mode: 0o644 })
+    }
+    return zdotDir
+  } catch {
+    return null
+  }
+}
+
+function setupIsolatedAgyEnvironment(
+  profileRootRaw: string,
+  searchDirs: string[],
+  customEnv: Record<string, string>
+): { binDir: string; profileRoot: string } | null {
+  try {
+    const resolvedRoot = path.resolve(profileRootRaw)
+    const profileRoot =
+      path.basename(resolvedRoot) === 'antigravity-cli'
+        ? path.dirname(path.dirname(resolvedRoot)) === path.dirname(resolvedRoot)
+          ? path.dirname(resolvedRoot)
+          : path.basename(path.dirname(resolvedRoot)) === '.gemini'
+            ? path.dirname(path.dirname(resolvedRoot))
+            : path.dirname(resolvedRoot)
+        : resolvedRoot
+    const realHome = os.homedir()
+    if (path.resolve(profileRoot) === path.resolve(realHome)) return null
+
+    fs.mkdirSync(profileRoot, { recursive: true })
+
+    // Preserve developer tools/auth dotfiles inside the isolated HOME without sharing .gemini
+    const sharedHomeEntries = [
+      '.ssh',
+      '.gitconfig',
+      '.npmrc',
+      '.netrc',
+      '.gnupg',
+      '.config',
+      '.local',
+      '.cargo',
+      '.aws',
+      '.kube',
+      '.docker',
+      '.zshrc',
+      '.zprofile',
+      '.bashrc',
+      '.bash_profile'
+    ]
+    for (const entry of sharedHomeEntries) {
+      const src = path.join(realHome, entry)
+      const dst = path.join(profileRoot, entry)
+      try {
+        if (!fs.existsSync(src)) continue
+        try {
+          if (fs.lstatSync(dst)) continue
+        } catch {
+          // target does not exist yet
+        }
+        const stat = fs.statSync(src)
+        safeSymlinkOrCopy(src, dst, stat.isDirectory())
+      } catch {
+        /* ignore non-critical entry */
+      }
+    }
+
+    const isolatedCliDir = path.join(profileRoot, '.gemini', 'antigravity-cli')
+    fs.mkdirSync(isolatedCliDir, { recursive: true })
+    linkSharedProviderAssets('gemini', isolatedCliDir)
+
+    const settingsPath = path.join(isolatedCliDir, 'settings.json')
+    const baseSettingsPath = path.join(realHome, '.gemini', 'antigravity-cli', 'settings.json')
+    let baseConfig: Record<string, unknown> = {}
+    if (fs.existsSync(baseSettingsPath)) {
+      try {
+        baseConfig = JSON.parse(fs.readFileSync(baseSettingsPath, 'utf-8'))
+      } catch {
+        /* ignore */
+      }
+    }
+    let existingConfig: Record<string, unknown> = {}
+    if (fs.existsSync(settingsPath)) {
+      try {
+        existingConfig = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'))
+      } catch {
+        /* ignore */
+      }
+    }
+    const mergedConfig: Record<string, unknown> = { ...baseConfig, ...existingConfig }
+    if (customEnv.AGY_ACCOUNT) {
+      mergedConfig.account = customEnv.AGY_ACCOUNT
+      mergedConfig.selectedAuthType = 'google_account'
+    } else if (!existingConfig.account) {
+      delete mergedConfig.account
+      delete mergedConfig.selectedAuthType
+    }
+    fs.writeFileSync(settingsPath, JSON.stringify(mergedConfig, null, 2), 'utf-8')
+
+    const realAgy = findRealBinary('agy', searchDirs)
+    if (!realAgy) return null
+
+    const binDir = path.join(profileRoot, 'bin')
+    fs.mkdirSync(binDir, { recursive: true })
+    if (process.platform === 'win32') {
+      const shimPath = path.join(binDir, 'agy.cmd')
+      fs.writeFileSync(
+        shimPath,
+        `@echo off\r\nREM ${NEXUS_SHIM_MARKER}\r\nset "HOME=${profileRoot}"\r\nset "USERPROFILE=${profileRoot}"\r\nset "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"\r\n"${realAgy}" %*\r\n`,
+        'utf-8'
+      )
+    } else {
+      const shimPath = path.join(binDir, 'agy')
+      fs.writeFileSync(
+        shimPath,
+        `#!/bin/sh\n${NEXUS_SHIM_MARKER}\nexec env HOME=${shellQuote(profileRoot)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 ${shellQuote(realAgy)} "$@"\n`,
+        { encoding: 'utf-8', mode: 0o755 }
+      )
+      fs.chmodSync(shimPath, 0o755)
+    }
+    return { binDir, profileRoot }
+  } catch {
+    return null
+  }
+}
+
 function send(owner: WebContents, channel: string, value: string | number): void {
   try {
     if (!owner.isDestroyed()) owner.send(channel, value)
@@ -155,7 +458,16 @@ function start(
   command?: string,
   customEnv?: Record<string, string>
 ): void {
-  if (typeof id !== 'string' || !id || processes.has(id)) return
+  if (typeof id !== 'string' || !id) return
+  const existing = processes.get(id)
+  if (existing) {
+    // Process is already running in background (Herdr-style). Re-attach active owner and stream history.
+    existing.owner = owner
+    if (existing.buffer.length > 0) {
+      send(owner, `pty-history-${id}`, existing.buffer.join(''))
+    }
+    return
+  }
   try {
     const directory = resolvePath(cwd)
     if (!fs.statSync(directory).isDirectory()) throw new Error('Working directory is not a folder')
@@ -171,45 +483,14 @@ function start(
       if (custom[key]) fs.mkdirSync(custom[key], { recursive: true })
     }
 
-    // Auto-initialize Antigravity settings.json in isolated profile data directory
-    if (custom.ANTIGRAVITY_APP_DATA_DIR) {
-      try {
-        fs.mkdirSync(custom.ANTIGRAVITY_APP_DATA_DIR, { recursive: true })
-        const settingsPath = path.join(custom.ANTIGRAVITY_APP_DATA_DIR, 'settings.json')
-        const baseSettingsPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json')
-        let baseConfig: Record<string, unknown> = {}
-        if (fs.existsSync(baseSettingsPath)) {
-          try {
-            baseConfig = JSON.parse(fs.readFileSync(baseSettingsPath, 'utf-8'))
-          } catch {
-            /* ignore */
-          }
-        }
-        let existingConfig: Record<string, unknown> = {}
-        if (fs.existsSync(settingsPath)) {
-          try {
-            existingConfig = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'))
-          } catch {
-            /* ignore */
-          }
-        }
-        const mergedConfig: Record<string, unknown> = {
-          ...baseConfig,
-          ...existingConfig
-        }
-        if (custom.AGY_ACCOUNT) {
-          mergedConfig.account = custom.AGY_ACCOUNT
-          mergedConfig.selectedAuthType = 'google_account'
-        } else if (!existingConfig.account) {
-          // Do not inherit base global account into an isolated profile without explicit config
-          delete mergedConfig.account
-          delete mergedConfig.selectedAuthType
-        }
-        fs.writeFileSync(settingsPath, JSON.stringify(mergedConfig, null, 2), 'utf-8')
-      } catch {
-        /* ignore initialization failure */
-      }
+    // Share common AI provider assets (skills, rules, MCP, templates) across account subscriptions
+    if (custom.CLAUDE_CONFIG_DIR) {
+      linkSharedProviderAssets('claude', custom.CLAUDE_CONFIG_DIR)
     }
+    if (custom.CODEX_HOME) {
+      linkSharedProviderAssets('chatgpt', custom.CODEX_HOME)
+    }
+
     const existingPath = (process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin').split(path.delimiter)
     const extraPath = [
       path.join(os.homedir(), '.npm-global', 'bin'),
@@ -219,6 +500,18 @@ function start(
       '/opt/homebrew/sbin',
       '/usr/local/bin'
     ]
+    const baseSearchDirs = [...new Set([...extraPath, ...existingPath])]
+    const agyProfileRoot = custom.GEMINI_DIR || custom.ANTIGRAVITY_APP_DATA_DIR
+    const isolatedAgy = agyProfileRoot
+      ? setupIsolatedAgyEnvironment(agyProfileRoot, baseSearchDirs, custom)
+      : null
+    const agyShimBinDir = isolatedAgy?.binDir || null
+    const zshZdotDir =
+      isolatedAgy && path.basename(shell) === 'zsh'
+        ? setupZshShimWrapper(isolatedAgy.profileRoot, isolatedAgy.binDir)
+        : null
+    const pathEntries = agyShimBinDir ? [agyShimBinDir, ...baseSearchDirs] : baseSearchDirs
+
     const shellArgs = process.platform === 'win32' ? [] : ['-l']
     const child = pty.spawn(shell, shellArgs, {
       name: 'xterm-256color',
@@ -232,11 +525,13 @@ function start(
         HOME: os.homedir(),
         SHELL: shell,
         LANG: process.env.LANG || 'en_US.UTF-8',
-        PATH: [...new Set([...extraPath, ...existingPath])].join(path.delimiter),
+        PATH: pathEntries.join(path.delimiter),
         TERMINAL_NAME: name,
         NEXUS_ENV: '1',
         NEXUS_PANE_ID: id,
-        ...custom
+        ...custom,
+        ...(agyShimBinDir ? { NEXUS_AGY_BIN_DIR: agyShimBinDir } : {}),
+        ...(zshZdotDir ? { ZDOTDIR: zshZdotDir } : {})
       } as Record<string, string>
     })
     let markExited!: () => void
@@ -275,7 +570,7 @@ function start(
         entry.buffer[0] = entry.buffer[0].slice(-100_000)
         entry.bufferLength = 100_000
       }
-      if (processes.get(id) === entry) send(owner, `pty-out-${id}`, data)
+      if (processes.get(id) === entry) send(entry.owner, `pty-out-${id}`, data)
     })
     child.onExit(({ exitCode }) => {
       ipcMain.removeAllListeners(`pty-in-${id}`)
@@ -284,7 +579,7 @@ function start(
       if (processes.get(id) !== entry) return
       processes.delete(id)
       if (entry.bootstrap) clearTimeout(entry.bootstrap)
-      send(owner, `pty-exit-${id}`, exitCode)
+      send(entry.owner, `pty-exit-${id}`, exitCode)
     })
     if (command) {
       let executed = false
@@ -374,8 +669,16 @@ export function initPtyManager(): void {
     }
   )
   ipcMain.on('pty-write', (event, id: string, data: string) => {
+    if (typeof id !== 'string' || typeof data !== 'string') return
     const entry = processes.get(id)
-    if (entry?.owner === event.sender && typeof data === 'string') entry.process.write(data)
+    if (entry) {
+      entry.owner = event.sender
+      try {
+        entry.process.write(data)
+      } catch {
+        // Process may have exited or PTY closed
+      }
+    }
   })
   ipcMain.on('pty-input', (event, arg1: string | { id: string; data: string }, arg2?: string) => {
     let id = ''
@@ -388,7 +691,8 @@ export function initPtyManager(): void {
       data = typeof arg2 === 'string' ? arg2 : ''
     }
     const entry = processes.get(id)
-    if (entry?.owner === event.sender && typeof data === 'string') {
+    if (entry && typeof data === 'string') {
+      entry.owner = event.sender
       try {
         entry.process.write(data)
       } catch {
@@ -399,12 +703,13 @@ export function initPtyManager(): void {
   ipcMain.on('pty-resize', (event, id: string, cols: number, rows: number) => {
     const entry = processes.get(id)
     if (
-      entry?.owner === event.sender &&
+      entry &&
       Number.isInteger(cols) &&
       Number.isInteger(rows) &&
       cols > 0 &&
       rows > 0
     ) {
+      entry.owner = event.sender
       try {
         entry.process.resize(cols, rows)
       } catch {
@@ -451,14 +756,20 @@ export function initPtyManager(): void {
   )
   ipcMain.on('pty-request-history', (event, id: string) => {
     const entry = processes.get(id)
-    if (entry && entry.buffer.length > 0) {
-      send(event.sender, `pty-history-${id}`, entry.buffer.join(''))
+    if (entry) {
+      entry.owner = event.sender
+      if (entry.buffer.length > 0) {
+        send(event.sender, `pty-history-${id}`, entry.buffer.join(''))
+      }
     }
   })
   ipcMain.on('pty-reconnect', (event, id: string) => {
     const entry = processes.get(id)
-    if (entry && entry.buffer.length > 0) {
-      send(event.sender, `pty-history-${id}`, entry.buffer.join(''))
+    if (entry) {
+      entry.owner = event.sender
+      if (entry.buffer.length > 0) {
+        send(event.sender, `pty-history-${id}`, entry.buffer.join(''))
+      }
     }
   })
 }

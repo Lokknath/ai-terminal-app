@@ -70,6 +70,7 @@ export default function NotesWorkspace(): JSX.Element {
     const timer = setTimeout(() => {
       try {
         localStorage.setItem(storageKey, JSON.stringify(notes))
+        void window.api?.updateUserAppData?.({ notes }).catch(() => {})
         setSaveState('saved')
       } catch {
         setSaveState('error')
@@ -79,15 +80,37 @@ export default function NotesWorkspace(): JSX.Element {
   }, [notes])
 
   useEffect(() => {
+    let active = true
+    const hasLocal = Boolean(localStorage.getItem(storageKey))
+    window.api
+      ?.getUserAppData?.()
+      .then((data) => {
+        if (!active || !data) return
+        if (!hasLocal && Array.isArray(data.notes) && data.notes.length > 0) {
+          setNotes(data.notes)
+          setSelectedId(data.notes[0].id)
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(data.notes))
+          } catch {
+            /* ignore */
+          }
+        } else if (hasLocal && !data.notes?.length && notesRef.current.length > 0) {
+          void window.api?.updateUserAppData?.({ notes: notesRef.current }).catch(() => {})
+        }
+      })
+      .catch(() => {})
+
     const flush = (): void => {
       try {
         localStorage.setItem(storageKey, JSON.stringify(notesRef.current))
+        void window.api?.updateUserAppData?.({ notes: notesRef.current }).catch(() => {})
       } catch {
         // The visible save state already reports storage failures while mounted.
       }
     }
     window.addEventListener('pagehide', flush)
     return () => {
+      active = false
       window.removeEventListener('pagehide', flush)
       flush() // Switching workspace modes can unmount before the debounce fires.
     }

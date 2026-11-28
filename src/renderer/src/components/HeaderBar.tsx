@@ -3,8 +3,9 @@ import {
   Activity,
   AlertCircle,
   Bot,
-  Clock3,
   ChevronDown,
+  ClipboardList,
+  Clock3,
   Columns2,
   Columns3,
   FolderOpen,
@@ -57,9 +58,10 @@ interface HeaderBarProps {
   onOpenTerminalWithAccount?: (account: AIAccount, cwd?: string) => void
   onOpenFolderPickerForAccount?: (account: AIAccount) => void
   onOpenFolderPicker?: () => void
-  onOpenWebChat?: (url: string, title: string) => void
+  onOpenWebChat?: (url: string, title: string, partition?: string, accountId?: string) => void
   onToggleFocusSplit: () => void
   onOpenNewModal: () => void
+  onOpenClipboardHistory?: () => void
 }
 
 const modes: { mode: AppMode; label: string; shortcut: string; icon: LucideIcon }[] = [
@@ -137,6 +139,30 @@ function formatStopwatch(totalSeconds: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
+function readInitialStopwatchState(): StopwatchStorageData {
+  try {
+    const raw = localStorage.getItem(STOPWATCH_STORAGE_KEY)
+    if (raw) {
+      const saved = JSON.parse(raw) as StopwatchStorageData
+      if (saved && typeof saved.accumulatedMs === 'number' && Number.isFinite(saved.accumulatedMs)) {
+        return {
+          running: Boolean(saved.running),
+          accumulatedMs: Math.max(0, saved.accumulatedMs),
+          startTime: typeof saved.startTime === 'number' ? saved.startTime : null
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return { running: false, accumulatedMs: 0, startTime: null }
+}
+
+function computeStopwatchSeconds(sw: StopwatchStorageData, now = Date.now()): number {
+  const totalMs = sw.running && sw.startTime ? sw.accumulatedMs + Math.max(0, now - sw.startTime) : sw.accumulatedMs
+  return Math.floor(totalMs / 1000)
+}
+
 export default function HeaderBar({
   visiblePaneCount,
   onApplyLayout,
@@ -147,43 +173,43 @@ export default function HeaderBar({
   onOpenFolderPicker,
   onOpenWebChat,
   onToggleFocusSplit,
-  onOpenNewModal
+  onOpenNewModal,
+  onOpenClipboardHistory
 }: HeaderBarProps): JSX.Element {
   const { state, dispatch } = useApp()
   const [layoutOpen, setLayoutOpen] = useState(false)
   const [newMenuOpen, setNewMenuOpen] = useState(false)
-  const [clock, setClock] = useState(0)
-  const [stopwatchRunning, setStopwatchRunning] = useState(false)
-  const [stopwatchElapsedSec, setStopwatchElapsedSec] = useState(0)
-  const stopwatchRef = useRef<StopwatchStorageData>({
-    running: false,
-    accumulatedMs: 0,
-    startTime: null
-  })
+  const [clock, setClock] = useState(() => Date.now())
+  const initialStopwatch = useMemo(() => readInitialStopwatchState(), [])
+  const [stopwatchRunning, setStopwatchRunning] = useState(initialStopwatch.running)
+  const [stopwatchElapsedSec, setStopwatchElapsedSec] = useState(() =>
+    computeStopwatchSeconds(initialStopwatch)
+  )
+  const stopwatchRef = useRef<StopwatchStorageData>(initialStopwatch)
   const menuRef = useRef<HTMLDivElement>(null)
   const layoutButtonRef = useRef<HTMLButtonElement>(null)
   const newMenuRef = useRef<HTMLDivElement>(null)
   const newButtonRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
-    let saved: StopwatchStorageData | null = null
-    try {
-      const raw = localStorage.getItem(STOPWATCH_STORAGE_KEY)
-      if (raw) saved = JSON.parse(raw)
-    } catch {
-      // ignore
-    }
-
-    if (saved && typeof saved.accumulatedMs === 'number') {
-      stopwatchRef.current = saved
-      if (saved.running && saved.startTime) {
-        const currentElapsed = saved.accumulatedMs + (Date.now() - saved.startTime)
-        setStopwatchElapsedSec(Math.floor(currentElapsed / 1000))
-        setStopwatchRunning(true)
-      } else {
-        setStopwatchElapsedSec(Math.floor(saved.accumulatedMs / 1000))
-        setStopwatchRunning(false)
-      }
+    let active = true
+    const hasLocal = Boolean(localStorage.getItem(STOPWATCH_STORAGE_KEY))
+    window.api
+      ?.getUserAppData?.()
+      .then((data) => {
+        if (!active || hasLocal || !data?.stopwatch) return
+        stopwatchRef.current = data.stopwatch
+        setStopwatchRunning(data.stopwatch.running)
+        setStopwatchElapsedSec(computeStopwatchSeconds(data.stopwatch))
+        try {
+          localStorage.setItem(STOPWATCH_STORAGE_KEY, JSON.stringify(data.stopwatch))
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
     }
   }, [])
 
@@ -221,6 +247,7 @@ export default function HeaderBar({
       } catch {
         // ignore
       }
+      void window.api?.updateUserAppData?.({ stopwatch: nextState }).catch(() => {})
     } else {
       const nextState: StopwatchStorageData = {
         running: true,
@@ -234,6 +261,7 @@ export default function HeaderBar({
       } catch {
         // ignore
       }
+      void window.api?.updateUserAppData?.({ stopwatch: nextState }).catch(() => {})
     }
   }
 
@@ -251,6 +279,7 @@ export default function HeaderBar({
     } catch {
       // ignore
     }
+    void window.api?.updateUserAppData?.({ stopwatch: nextState }).catch(() => {})
   }
 
   const stopwatchTooltip = useMemo(() => {
@@ -396,24 +425,21 @@ export default function HeaderBar({
               className="brand-ist"
               title={
                 clock
-                  ? new Intl.DateTimeFormat('en-IN', {
-                      timeZone: 'Asia/Kolkata',
+                  ? new Intl.DateTimeFormat(undefined, {
                       dateStyle: 'full',
-                      timeStyle: 'short'
+                      timeStyle: 'long'
                     }).format(clock)
-                  : 'India Standard Time'
+                  : 'Local System Time'
               }
             >
               <Clock3 size={10} />{' '}
               {clock
-                ? new Intl.DateTimeFormat('en-IN', {
-                    timeZone: 'Asia/Kolkata',
+                ? new Intl.DateTimeFormat(undefined, {
                     hour: 'numeric',
                     minute: '2-digit',
-                    hour12: true
+                    timeZoneName: 'short'
                   }).format(clock)
-                : '—'}{' '}
-              IST
+                : '—'}
             </span>
             <span className="brand-divider" aria-hidden="true">•</span>
             <div
@@ -657,6 +683,31 @@ export default function HeaderBar({
           </div>
         ) : null}
 
+        {/* Clipboard History Shortcut Button */}
+        <button
+          type="button"
+          className="header-control"
+          onClick={() => {
+            if (onOpenClipboardHistory) {
+              onOpenClipboardHistory()
+            } else {
+              window.dispatchEvent(new CustomEvent('nexus-open-clipboard-history'))
+            }
+          }}
+          title="Clipboard History (⌘⇧V)"
+          aria-label="Clipboard history"
+          style={{
+            padding: '5px 8px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '5px',
+            fontSize: '12px'
+          }}
+        >
+          <ClipboardList size={13} color="#8baeff" />
+          <span style={{ fontSize: '11px', color: '#94a3b8' }}>Clips</span>
+        </button>
+
         {/* Enhanced "+ New" Dropdown */}
         <div
           className="new-control-container"
@@ -702,10 +753,16 @@ export default function HeaderBar({
                 position: 'absolute',
                 right: 0,
                 top: 'calc(100% + 6px)',
-                width: '300px',
+                width: '320px',
                 maxHeight: 'calc(100vh - 70px)',
                 overflowY: 'auto',
-                zIndex: 350
+                zIndex: 350,
+                backgroundColor: 'rgba(17, 21, 34, 0.96)',
+                backdropFilter: 'blur(20px)',
+                border: '1px solid rgba(139, 174, 255, 0.3)',
+                boxShadow: '0 16px 40px rgba(0, 0, 0, 0.8), 0 0 25px rgba(139, 174, 255, 0.15)',
+                borderRadius: '12px',
+                animation: 'nexusModalSpringIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
               }}
             >
               <div className="menu-heading">Quick Launch</div>
@@ -751,8 +808,8 @@ export default function HeaderBar({
               >
                 <Sparkles size={16} color="#759dff" />
                 <span>
-                  <strong>Launch Agent in Folder...</strong>
-                  <small>Pick an AI agent and project directory</small>
+                  <strong>All Agents & Templates...</strong>
+                  <small>Open dialog to launch any agent, profile, or browser</small>
                 </span>
               </button>
 
@@ -853,55 +910,79 @@ export default function HeaderBar({
                 </>
               )}
 
-              {onOpenWebChat && (
-                <>
-                  <div className="menu-heading" style={{ marginTop: '8px' }}>
-                    Web AI Chat
-                  </div>
-                  <button
-                    type="button"
-                    className="layout-option"
-                    onClick={() => {
-                      onOpenWebChat('https://claude.ai', 'Claude.ai')
-                      setNewMenuOpen(false)
-                    }}
-                  >
-                    <Globe size={15} color="#d97706" />
-                    <span>
-                      <strong>Claude.ai Web</strong>
-                      <small>claude.ai</small>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="layout-option"
-                    onClick={() => {
-                      onOpenWebChat('https://chatgpt.com', 'ChatGPT')
-                      setNewMenuOpen(false)
-                    }}
-                  >
-                    <Globe size={15} color="#10b981" />
-                    <span>
-                      <strong>ChatGPT Web</strong>
-                      <small>chatgpt.com</small>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="layout-option"
-                    onClick={() => {
-                      onOpenWebChat('https://gemini.google.com', 'Gemini Web')
-                      setNewMenuOpen(false)
-                    }}
-                  >
-                    <Globe size={15} color="#3b82f6" />
-                    <span>
-                      <strong>Gemini Web</strong>
-                      <small>gemini.google.com</small>
-                    </span>
-                  </button>
-                </>
-              )}
+              {onOpenWebChat &&
+                (() => {
+                  const resolveWebAccount = (providerId: 'claude' | 'chatgpt' | 'gemini'): AIAccount | undefined =>
+                    state.aiAccounts.find((a) => a.providerId === providerId && a.isDefault) ||
+                    state.aiAccounts.find((a) => a.providerId === providerId)
+                  const claudeAcc = resolveWebAccount('claude')
+                  const chatgptAcc = resolveWebAccount('chatgpt')
+                  const geminiAcc = resolveWebAccount('gemini')
+                  return (
+                    <>
+                      <div className="menu-heading" style={{ marginTop: '8px' }}>
+                        Web AI Chat
+                      </div>
+                      <button
+                        type="button"
+                        className="layout-option"
+                        onClick={() => {
+                          onOpenWebChat(
+                            claudeAcc?.url || 'https://claude.ai',
+                            claudeAcc?.name || 'Claude.ai',
+                            claudeAcc?.partition,
+                            claudeAcc?.id
+                          )
+                          setNewMenuOpen(false)
+                        }}
+                      >
+                        <Globe size={15} color="#d97706" />
+                        <span>
+                          <strong>{claudeAcc ? `${claudeAcc.name} Web` : 'Claude.ai Web'}</strong>
+                          <small>claude.ai</small>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="layout-option"
+                        onClick={() => {
+                          onOpenWebChat(
+                            chatgptAcc?.url || 'https://chatgpt.com',
+                            chatgptAcc?.name || 'ChatGPT',
+                            chatgptAcc?.partition,
+                            chatgptAcc?.id
+                          )
+                          setNewMenuOpen(false)
+                        }}
+                      >
+                        <Globe size={15} color="#10b981" />
+                        <span>
+                          <strong>{chatgptAcc ? `${chatgptAcc.name} Web` : 'ChatGPT Web'}</strong>
+                          <small>chatgpt.com</small>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="layout-option"
+                        onClick={() => {
+                          onOpenWebChat(
+                            geminiAcc?.url || 'https://gemini.google.com',
+                            geminiAcc?.name || 'Gemini Web',
+                            geminiAcc?.partition,
+                            geminiAcc?.id
+                          )
+                          setNewMenuOpen(false)
+                        }}
+                      >
+                        <Globe size={15} color="#3b82f6" />
+                        <span>
+                          <strong>{geminiAcc ? `${geminiAcc.name} Web` : 'Gemini Web'}</strong>
+                          <small>gemini.google.com</small>
+                        </span>
+                      </button>
+                    </>
+                  )
+                })()}
 
               <div
                 style={{

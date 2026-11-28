@@ -213,12 +213,43 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     }
   }
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    let active = true
+    const hasSavedLocal = Boolean(localStorage.getItem(savedKey))
+    const hasHistoryLocal = Boolean(localStorage.getItem(historyKey))
+    window.api
+      ?.getUserAppData?.()
+      .then((data) => {
+        if (!active || !data) return
+        if (!hasSavedLocal && Array.isArray(data.apiSaved) && data.apiSaved.length > 0) {
+          setSaved(data.apiSaved)
+          try {
+            localStorage.setItem(savedKey, JSON.stringify(data.apiSaved))
+          } catch {
+            /* ignore */
+          }
+        } else if (hasSavedLocal && !data.apiSaved?.length && saved.length > 0) {
+          void window.api?.updateUserAppData?.({ apiSaved: saved }).catch(() => {})
+        }
+        if (!hasHistoryLocal && Array.isArray(data.apiHistory) && data.apiHistory.length > 0) {
+          setHistory(data.apiHistory)
+          try {
+            localStorage.setItem(historyKey, JSON.stringify(data.apiHistory))
+          } catch {
+            /* ignore */
+          }
+        } else if (hasHistoryLocal && !data.apiHistory?.length && history.length > 0) {
+          void window.api?.updateUserAppData?.({ apiHistory: history }).catch(() => {})
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      active = false
       if (activeRequestRef.current) window.api.cancelApiRequest(activeRequestRef.current)
-    },
-    []
-  )
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const send = async (
     overrideUrl?: string,
@@ -237,11 +268,12 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
         targetUrl = `http://${targetUrl}`
       }
       const targetMethod = (overrideMethod !== undefined ? overrideMethod : method).toUpperCase()
-      const targetBody = overrideBody !== undefined ? overrideBody : body
+      const rawBody = overrideBody !== undefined ? overrideBody : body
+      const targetBody = targetMethod === 'GET' || targetMethod === 'HEAD' ? '' : rawBody
       const parsed = new URL(targetUrl)
       if (!['http:', 'https:'].includes(parsed.protocol))
         throw new Error('Use an HTTP or HTTPS URL.')
-      const parsedHeaders = overrideHeaders || parseHeaders(headers)
+      const parsedHeaders = { ...(overrideHeaders || parseHeaders(headers)) }
       if (
         targetBody.trim() &&
         /application\/json/i.test(
@@ -252,6 +284,21 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
           JSON.parse(targetBody)
         } catch {
           throw new Error('The JSON request body is invalid.')
+        }
+      } else if (
+        targetBody.trim() &&
+        !parsedHeaders['Content-Type'] &&
+        !parsedHeaders['content-type']
+      ) {
+        // Auto-detect JSON and inject header
+        const trimmed = targetBody.trim()
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            JSON.parse(trimmed)
+            parsedHeaders['Content-Type'] = 'application/json'
+          } catch {
+            // ignore
+          }
         }
       }
       requestId = crypto.randomUUID()
@@ -266,23 +313,24 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
       })
       setResponse(result)
       setResponseTab('body')
-      const next = [
-        {
-          id: crypto.randomUUID(),
-          method: targetMethod,
-          url: safeHistoryUrl(parsed.toString()),
-          status: result.status,
-          durationMs: result.durationMs,
-          at: Date.now()
-        },
-        ...history
-      ].slice(0, 30)
-      setHistory(next)
-      try {
-        localStorage.setItem(historyKey, JSON.stringify(next))
-      } catch {
-        setNotice('Request finished, but history could not be saved.')
+      const nextItem: HistoryItem = {
+        id: crypto.randomUUID(),
+        method: targetMethod,
+        url: safeHistoryUrl(parsed.toString()),
+        status: result.status,
+        durationMs: result.durationMs,
+        at: Date.now()
       }
+      setHistory((prev) => {
+        const next = [nextItem, ...prev].slice(0, 30)
+        try {
+          localStorage.setItem(historyKey, JSON.stringify(next))
+        } catch {
+          setNotice('Request finished, but history could not be saved.')
+        }
+        void window.api?.updateUserAppData?.({ apiHistory: next }).catch(() => {})
+        return next
+      })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Request failed.')
     } finally {
@@ -315,6 +363,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     try {
       localStorage.setItem(savedKey, JSON.stringify(next))
       setSaved(next)
+      void window.api?.updateUserAppData?.({ apiSaved: next }).catch(() => {})
       setNotice('Request saved locally. Authorization headers were omitted.')
     } catch {
       setError('Could not save this request on this device.')
@@ -326,6 +375,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     try {
       localStorage.setItem(savedKey, JSON.stringify(next))
       setSaved(next)
+      void window.api?.updateUserAppData?.({ apiSaved: next }).catch(() => {})
       setNotice('Saved request removed.')
     } catch {
       setError('Could not update saved requests.')
@@ -336,6 +386,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     try {
       localStorage.removeItem(historyKey)
       setHistory([])
+      void window.api?.updateUserAppData?.({ apiHistory: [] }).catch(() => {})
       setNotice('Request history cleared.')
     } catch {
       setError('Could not clear request history.')
@@ -492,6 +543,10 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                     type="button"
                     className="studio-secondary"
                     onClick={() => {
+                      if (!url.trim()) {
+                        setError('Enter a URL first to run cURL in a terminal.')
+                        return
+                      }
                       let parsedHeaders = {}
                       try {
                         parsedHeaders = parseHeaders(headers)
@@ -958,7 +1013,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 type="button"
                 onClick={() => {
                   setImportCurlText(
-                    `curl 'https://www.easemytrip.us/flight-search/ngsw.json?ngsw-cache-bust=0.7856671781126772' \\\n  -H 'accept: */*' \\\n  -H 'accept-language: en-GB,en;q=0.7' \\\n  -b 'etmsid=2026917144013212-779pbq-ekdr-bi4ssqizk-lv7goguqvo; etmuid=2026917144013214-pkcl5r-pjws-nlnhmwtw-vrp09g9zj6; G_ENABLED_IDPS=google; emt_trip_type=O; TOKEN=DCZH52dYi/kheZEKElW0pvFqifVXeOo8TsQNvMFuML8EQNjlGWBuOGDPBf+fWaeq' \\\n  -H 'priority: u=1, i' \\\n  -H 'referer: https://www.easemytrip.us/flight-search/ngsw-worker.js' \\\n  -H 'sec-fetch-dest: empty' \\\n  -H 'sec-fetch-mode: cors' \\\n  -H 'sec-fetch-site: same-origin' \\\n  -H 'sec-gpc: 1' \\\n  -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'`
+                    `curl 'https://jsonplaceholder.typicode.com/posts' \\\n  -X POST \\\n  -H 'Content-Type: application/json' \\\n  -H 'Accept: application/json' \\\n  -d '{"title":"Nexus API Test","body":"Verify HTTP runner","userId":1}'`
                   )
                 }}
                 style={{
@@ -970,7 +1025,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                   textDecoration: 'underline'
                 }}
               >
-                Insert EaseMyTrip Sample
+                Insert Sample Request
               </button>
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button

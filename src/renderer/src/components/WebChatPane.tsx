@@ -1,9 +1,16 @@
 /* eslint-disable react/no-unknown-property */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useState, useRef, useEffect, FormEvent } from 'react'
+import { useState, useRef, useEffect, useCallback, FormEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { useApp } from '../store/AppContext'
-import { CHROME_USER_AGENT } from '../types'
+import { AIAccount, CHROME_USER_AGENT } from '../types'
 import { describeWebLoadError } from '../utils/web-errors'
+import {
+  useWebviewInert,
+  useMenuReposition,
+  computeAnchoredMenuPosition,
+  type MenuPosition
+} from '../utils/floating-menu'
 import {
   X,
   ExternalLink,
@@ -30,6 +37,8 @@ interface WebChatPaneProps {
   url: string
   title: string
   partition?: string
+  accountId?: string
+  onAccountChange?: (account: AIAccount) => void
   onDuplicate?: () => void
   onNewTab?: () => void
   onFocus?: () => void
@@ -62,6 +71,8 @@ export default function WebChatPane({
   url,
   title,
   partition = 'persist:webchat',
+  accountId,
+  onAccountChange,
   onDuplicate,
   onNewTab,
   onFocus,
@@ -81,8 +92,11 @@ export default function WebChatPane({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [showSplitMenu, setShowSplitMenu] = useState<'right' | 'down' | null>(null)
   const [currentPartition, setCurrentPartition] = useState(partition)
+  const [currentAccountId, setCurrentAccountId] = useState(accountId)
   const [currentPaneTitle, setCurrentPaneTitle] = useState(title)
   const [showAccountMenu, setShowAccountMenu] = useState(false)
+  const [accountMenuPos, setAccountMenuPos] = useState<MenuPosition | null>(null)
+  const [splitMenuPos, setSplitMenuPos] = useState<MenuPosition | null>(null)
   const [pasteFeedback, setPasteFeedback] = useState<{ text: string; success: boolean } | null>(
     null
   )
@@ -95,20 +109,36 @@ export default function WebChatPane({
   const webviewRef = useRef<any>(null)
   const navigationAttemptRef = useRef(0)
   const splitMenuRef = useRef<HTMLDivElement>(null)
+  const splitButtonRightRef = useRef<HTMLButtonElement>(null)
+  const splitButtonDownRef = useRef<HTMLButtonElement>(null)
+  const splitMenuPortalRef = useRef<HTMLDivElement>(null)
   const accountMenuRef = useRef<HTMLDivElement>(null)
+  const accountButtonRef = useRef<HTMLButtonElement>(null)
+  const accountMenuPortalRef = useRef<HTMLDivElement>(null)
+
+  const currentMatchedAccount =
+    (currentAccountId ? (state.aiAccounts || []).find((a) => a.id === currentAccountId) : undefined) ||
+    (currentPartition ? (state.aiAccounts || []).find((a) => a.partition === currentPartition) : undefined)
+
+  const detectProviderFromHint = (hintUrl: string, hintTitle: string): AIAccount['providerId'] => {
+    const lowerUrl = hintUrl.toLowerCase()
+    const lowerTitle = hintTitle.toLowerCase()
+    if (lowerUrl.includes('claude') || lowerTitle.includes('claude')) return 'claude'
+    if (lowerUrl.includes('chatgpt') || lowerUrl.includes('openai') || lowerTitle.includes('chatgpt'))
+      return 'chatgpt'
+    if (lowerUrl.includes('gemini') || lowerTitle.includes('gemini')) return 'gemini'
+    return 'custom'
+  }
+
+  const activeProvider =
+    currentMatchedAccount?.providerId ||
+    (() => {
+      const fromCurrent = detectProviderFromHint(currentUrl, currentPaneTitle)
+      return fromCurrent !== 'custom' ? fromCurrent : detectProviderFromHint(url, title)
+    })()
 
   // Find all accounts of the same provider
-  const matchingAccounts = (state.aiAccounts || []).filter((a) => {
-    const prov =
-      url.includes('claude') || title.toLowerCase().includes('claude')
-        ? 'claude'
-        : url.includes('chatgpt') || title.toLowerCase().includes('chatgpt')
-          ? 'chatgpt'
-          : url.includes('gemini') || title.toLowerCase().includes('gemini')
-            ? 'gemini'
-            : 'custom'
-    return a.providerId === prov
-  })
+  const matchingAccounts = (state.aiAccounts || []).filter((a) => a.providerId === activeProvider)
 
   const isBraveOrSearch =
     title.toLowerCase().includes('brave') ||
@@ -145,9 +175,14 @@ export default function WebChatPane({
           })()
         `)
         if (detected && typeof detected === 'string') {
-          const acc = state.aiAccounts.find(
-            (a) => a.partition === currentPartition || (a.providerId === 'gemini' && !currentPartition)
-          )
+          const acc =
+            (currentAccountId
+              ? state.aiAccounts.find((a) => a.id === currentAccountId)
+              : undefined) ||
+            (currentPartition
+              ? state.aiAccounts.find((a) => a.partition === currentPartition)
+              : undefined) ||
+            state.aiAccounts.find((a) => a.providerId === 'gemini' && !currentPartition)
           if (acc && acc.googleEmail !== detected) {
             void window.api.saveGoogleSSOCredentials(acc.id, detected)
           }
@@ -213,15 +248,56 @@ export default function WebChatPane({
       webview.removeEventListener('render-process-gone', handleRenderProcessGone)
       webview.removeEventListener('focus', handleFocus)
     }
-  }, [id, dispatch])
+  }, [id, dispatch, currentPartition, currentAccountId])
+
+  const computeAccountMenuPosition = useCallback(
+    () =>
+      computeAnchoredMenuPosition(accountButtonRef.current, {
+        width: 260,
+        maxHeight: 280,
+        align: 'left'
+      }),
+    []
+  )
+
+  const computeSplitMenuPosition = useCallback(
+    (dir: 'right' | 'down' | null) =>
+      computeAnchoredMenuPosition(
+        dir === 'down' ? splitButtonDownRef.current : splitButtonRightRef.current,
+        {
+          width: 220,
+          maxHeight: 340,
+          align: 'right'
+        }
+      ),
+    []
+  )
+
+  const syncSplitMenuPosition = useCallback(
+    () => computeSplitMenuPosition(showSplitMenu),
+    [computeSplitMenuPosition, showSplitMenu]
+  )
+
+  useWebviewInert(Boolean(showAccountMenu || showSplitMenu))
+  useMenuReposition(showAccountMenu, computeAccountMenuPosition, setAccountMenuPos)
+  useMenuReposition(Boolean(showSplitMenu), syncSplitMenuPosition, setSplitMenuPos)
 
   // Close split and account dropdowns on outside click
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent): void => {
-      if (splitMenuRef.current && !splitMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node
+      if (
+        splitMenuRef.current &&
+        !splitMenuRef.current.contains(target) &&
+        (!splitMenuPortalRef.current || !splitMenuPortalRef.current.contains(target))
+      ) {
         setShowSplitMenu(null)
       }
-      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+      if (
+        accountMenuRef.current &&
+        !accountMenuRef.current.contains(target) &&
+        (!accountMenuPortalRef.current || !accountMenuPortalRef.current.contains(target))
+      ) {
         setShowAccountMenu(false)
       }
     }
@@ -435,10 +511,17 @@ export default function WebChatPane({
           {matchingAccounts.length > 0 && (
             <div style={{ position: 'relative', flexShrink: 0 }} ref={accountMenuRef}>
               <button
+                ref={accountButtonRef}
                 aria-label={`Switch between ${matchingAccounts.length} accounts`}
                 onClick={(e) => {
                   e.stopPropagation()
-                  setShowAccountMenu(!showAccountMenu)
+                  if (showAccountMenu) {
+                    setShowAccountMenu(false)
+                    setAccountMenuPos(null)
+                  } else {
+                    setAccountMenuPos(computeAccountMenuPosition())
+                    setShowAccountMenu(true)
+                  }
                 }}
                 style={{
                   display: 'flex',
@@ -460,103 +543,114 @@ export default function WebChatPane({
                 <ChevronDown size={10} />
               </button>
 
-              {showAccountMenu && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    top: 'calc(100% + 4px)',
-                    left: 0,
-                    backgroundColor: '#18181f',
-                    border: '1px solid rgba(117, 157, 255, 0.4)',
-                    borderRadius: '8px',
-                    padding: '6px',
-                    boxShadow: '0 10px 30px rgba(0,0,0,0.85)',
-                    zIndex: 9999,
-                    minWidth: '250px'
-                  }}
-                >
+              {showAccountMenu &&
+                accountMenuPos &&
+                createPortal(
                   <div
+                    ref={accountMenuPortalRef}
+                    role="menu"
                     style={{
-                      fontSize: '9px',
-                      color: '#888',
-                      padding: '4px 8px',
-                      fontWeight: 700,
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.5px'
+                      position: 'fixed',
+                      top: accountMenuPos.top,
+                      left: accountMenuPos.left,
+                      backgroundColor: '#18181f',
+                      border: '1px solid rgba(117, 157, 255, 0.4)',
+                      borderRadius: '8px',
+                      padding: '6px',
+                      boxShadow: '0 10px 30px rgba(0,0,0,0.85)',
+                      zIndex: 99999,
+                      minWidth: '250px',
+                      maxHeight: 'min(320px, 50vh)',
+                      overflowY: 'auto'
                     }}
                   >
-                    Select Account (Isolated Cookie Partition)
-                  </div>
-                  {matchingAccounts.map((acc) => {
-                    const isActive = currentPartition === acc.partition
-                    return (
-                      <div
-                        key={acc.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '6px',
-                          padding: '4px 6px',
-                          borderRadius: '4px',
-                          backgroundColor: isActive ? 'rgba(117,157,255,0.1)' : 'transparent'
-                        }}
-                      >
-                        <button
-                          onClick={() => {
-                            setCurrentPartition(acc.partition)
-                            setCurrentPaneTitle(acc.name)
-                            setCurrentUrl(acc.url)
-                            setShowAccountMenu(false)
-                            setAddressInput(acc.url)
-                            setLoadError(null)
-                          }}
+                    <div
+                      style={{
+                        fontSize: '9px',
+                        color: '#888',
+                        padding: '4px 8px',
+                        fontWeight: 700,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.5px'
+                      }}
+                    >
+                      Select Account (Isolated Cookie Partition)
+                    </div>
+                    {matchingAccounts.map((acc) => {
+                      const isActive = currentAccountId
+                        ? acc.id === currentAccountId
+                        : currentPartition === acc.partition
+                      return (
+                        <div
+                          key={acc.id}
                           style={{
-                            flex: 1,
                             display: 'flex',
                             alignItems: 'center',
+                            justifyContent: 'space-between',
                             gap: '6px',
-                            background: 'transparent',
-                            border: 'none',
-                            color: isActive ? '#8baeff' : '#eee',
-                            fontSize: '11px',
-                            fontWeight: isActive ? 600 : 400,
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap'
+                            padding: '4px 6px',
+                            borderRadius: '4px',
+                            backgroundColor: isActive ? 'rgba(117,157,255,0.1)' : 'transparent'
                           }}
                         >
-                          <span>{isActive ? '●' : '○'}</span>
-                          <span>{acc.name}</span>
-                        </button>
-                        {onSplitRight && (
                           <button
                             onClick={() => {
-                              onSplitRight('webchat', acc.url, acc.name, acc.partition, acc.id)
+                              setCurrentAccountId(acc.id)
+                              setCurrentPartition(acc.partition)
+                              setCurrentPaneTitle(acc.name)
+                              setCurrentUrl(acc.url)
                               setShowAccountMenu(false)
+                              setAddressInput(acc.url)
+                              setLoadError(null)
+                              onAccountChange?.(acc)
                             }}
-                            title="Open this account beside in split screen"
                             style={{
-                              padding: '2px 5px',
-                              fontSize: '9px',
-                              borderRadius: '3px',
-                              background: 'rgba(255,255,255,0.06)',
-                              border: '1px solid rgba(255,255,255,0.1)',
-                              color: '#aaa',
+                              flex: 1,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              background: 'transparent',
+                              border: 'none',
+                              color: isActive ? '#8baeff' : '#eee',
+                              fontSize: '11px',
+                              fontWeight: isActive ? 600 : 400,
                               cursor: 'pointer',
+                              textAlign: 'left',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap'
                             }}
                           >
-                            ⧉ Split Beside
+                            <span>{isActive ? '●' : '○'}</span>
+                            <span>{acc.name}</span>
                           </button>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
+                          {onSplitRight && (
+                            <button
+                              onClick={() => {
+                                onSplitRight('webchat', acc.url, acc.name, acc.partition, acc.id)
+                                setShowAccountMenu(false)
+                              }}
+                              title="Open this account beside in split screen"
+                              style={{
+                                padding: '2px 5px',
+                                fontSize: '9px',
+                                borderRadius: '3px',
+                                background: 'rgba(255,255,255,0.06)',
+                                border: '1px solid rgba(255,255,255,0.1)',
+                                color: '#aaa',
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              ⧉ Split Beside
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>,
+                  document.body
+                )}
             </div>
           )}
 
@@ -586,8 +680,17 @@ export default function WebChatPane({
           {/* In-Pane Split Right Button */}
           {onSplitRight && (
             <button
+              ref={splitButtonRightRef}
               className="pane-split-button"
-              onClick={() => setShowSplitMenu(showSplitMenu === 'right' ? null : 'right')}
+              onClick={() => {
+                if (showSplitMenu === 'right') {
+                  setShowSplitMenu(null)
+                  setSplitMenuPos(null)
+                } else {
+                  setSplitMenuPos(computeSplitMenuPosition('right'))
+                  setShowSplitMenu('right')
+                }
+              }}
               title="Split Right with another panel"
               style={{
                 background:
@@ -610,8 +713,17 @@ export default function WebChatPane({
           {/* In-Pane Split Down Button */}
           {onSplitDown && (
             <button
+              ref={splitButtonDownRef}
               className="pane-split-button"
-              onClick={() => setShowSplitMenu(showSplitMenu === 'down' ? null : 'down')}
+              onClick={() => {
+                if (showSplitMenu === 'down') {
+                  setShowSplitMenu(null)
+                  setSplitMenuPos(null)
+                } else {
+                  setSplitMenuPos(computeSplitMenuPosition('down'))
+                  setShowSplitMenu('down')
+                }
+              }}
               title="Split Down with another panel"
               style={{
                 background:
@@ -631,26 +743,32 @@ export default function WebChatPane({
             </button>
           )}
 
-          {/* Split Dropdown Menu */}
-          {showSplitMenu && (
-            <div
-              style={{
-                position: 'absolute',
-                top: '26px',
-                right: '40px',
-                backgroundColor: 'rgba(18, 18, 24, 0.98)',
-                backdropFilter: 'blur(16px)',
-                border: '1px solid rgba(117, 157, 255, 0.4)',
-                boxShadow: '0 12px 30px rgba(0,0,0,0.8), 0 0 16px rgba(117,157,255,0.15)',
-                borderRadius: '8px',
-                padding: '6px',
-                zIndex: 9999,
-                width: '210px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '2px'
-              }}
-            >
+          {/* Split Dropdown Menu (portaled to avoid pane overflow clipping & webview click theft) */}
+          {showSplitMenu &&
+            splitMenuPos &&
+            createPortal(
+              <div
+                ref={splitMenuPortalRef}
+                role="menu"
+                style={{
+                  position: 'fixed',
+                  top: splitMenuPos.top,
+                  left: splitMenuPos.left,
+                  backgroundColor: 'rgba(18, 18, 24, 0.98)',
+                  backdropFilter: 'blur(16px)',
+                  border: '1px solid rgba(117, 157, 255, 0.4)',
+                  boxShadow: '0 12px 30px rgba(0,0,0,0.8), 0 0 16px rgba(117,157,255,0.15)',
+                  borderRadius: '8px',
+                  padding: '6px',
+                  zIndex: 99999,
+                  width: '220px',
+                  maxHeight: 'min(340px, 55vh)',
+                  overflowY: 'auto',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '2px'
+                }}
+              >
               <div
                 style={{
                   fontSize: '9px',
@@ -838,8 +956,9 @@ export default function WebChatPane({
                   </button>
                 </>
               )}
-            </div>
-          )}
+            </div>,
+              document.body
+            )}
 
           {/* Duplicate / Clone Screen */}
           {onDuplicate && (
@@ -1174,7 +1293,7 @@ export default function WebChatPane({
         </div>
       )}
       <webview
-        key={currentPartition}
+        key={currentAccountId || currentPartition || url}
         ref={webviewRef}
         src={currentUrl}
         style={{ flex: 1, border: 'none' }}

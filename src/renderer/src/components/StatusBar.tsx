@@ -1,7 +1,6 @@
 import { useState, useMemo } from 'react'
 import {
   Terminal,
-  Activity,
   AlertCircle,
   Loader2,
   Copy,
@@ -9,7 +8,15 @@ import {
   Coffee,
   Command,
   Maximize2,
-  Server
+  Server,
+  ArrowDownToLine,
+  X,
+  ClipboardList,
+  TerminalSquare,
+  Bot,
+  Globe,
+  Send,
+  NotebookPen
 } from 'lucide-react'
 import { useApp } from '../store/AppContext'
 
@@ -19,6 +26,7 @@ interface StatusBarProps {
   onNewTerminal?: () => void
   onToggleFocus?: () => void
   onOpenPortManager?: () => void
+  onOpenClipboardHistory?: () => void
 }
 
 export default function StatusBar({
@@ -26,7 +34,8 @@ export default function StatusBar({
   onOpenPalette,
   onNewTerminal,
   onToggleFocus,
-  onOpenPortManager
+  onOpenPortManager,
+  onOpenClipboardHistory
 }: StatusBarProps): JSX.Element {
   const { state, dispatch } = useApp()
   const [copiedPath, setCopiedPath] = useState(false)
@@ -71,44 +80,75 @@ export default function StatusBar({
     }
   }
 
-  const handleToggleKeepAwake = async (): Promise<void> => {
-    const next = !state.keepAwake
-    try {
-      const active = await window.api.setKeepAwake(next)
-      dispatch({ type: 'SET_KEEP_AWAKE', enabled: active })
-    } catch {
-      dispatch({ type: 'SET_KEEP_AWAKE', enabled: next })
+  const scopedPreventSleepCount = useMemo(
+    () =>
+      state.terminals.filter(
+        (t) =>
+          t.preventSleep &&
+          (t.agentState?.status === 'working' || t.agentState?.status === 'waiting')
+      ).length,
+    [state.terminals]
+  )
+  const effectiveKeepAwake = state.keepAwake || scopedPreventSleepCount > 0
+
+  const handleToggleKeepAwake = (): void => {
+    if (effectiveKeepAwake) {
+      dispatch({ type: 'SET_KEEP_AWAKE', enabled: false })
+      for (const term of state.terminals) {
+        if (term.preventSleep) {
+          dispatch({ type: 'TOGGLE_TERMINAL_PREVENT_SLEEP', id: term.id, enabled: false })
+        }
+      }
+      return
     }
+    dispatch({ type: 'SET_KEEP_AWAKE', enabled: true })
   }
 
-  const modeLabel = useMemo(() => {
-    switch (state.mode) {
-      case 'code':
-        return `Code (${state.viewMode})`
-      case 'agent':
-        return 'Agent Dashboard'
-      case 'chat':
-        return 'AI Chat'
-      case 'api':
-        return 'API Studio'
-      case 'notes':
-        return 'Notes'
-      case 'usage':
-        return 'Usage'
-      default:
-        return 'Workspace'
-    }
-  }, [state.mode, state.viewMode])
-
   return (
-    <footer className="nexus-status-bar" role="status" aria-label="Application status">
-      {/* Left: Terminal count & Swarm telemetry */}
-      <div className="status-bar-section status-bar-left">
+    <footer
+      className="nexus-status-bar"
+      role="status"
+      aria-label="Application status"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        height: '32px',
+        minHeight: '32px',
+        maxHeight: '32px',
+        backgroundColor: 'rgba(10, 13, 20, 0.95)',
+        backdropFilter: 'blur(16px)',
+        borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+        padding: '0 12px',
+        fontSize: '11px',
+        userSelect: 'none',
+        zIndex: 100,
+        overflow: 'hidden'
+      }}
+    >
+      {/* Left: Terminal count, Swarm telemetry & Workspace App Quick-Switcher */}
+      <div
+        className="status-bar-section status-bar-left"
+        style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}
+      >
         <button
           type="button"
           className="status-bar-item status-bar-pill"
           onClick={onNewTerminal}
           title="Active sessions. Click to launch new terminal."
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '5px',
+            padding: '3px 8px',
+            borderRadius: '5px',
+            backgroundColor: 'rgba(255, 255, 255, 0.05)',
+            border: '1px solid rgba(255, 255, 255, 0.1)',
+            color: '#e2e8f0',
+            cursor: 'pointer',
+            fontSize: '11px',
+            fontWeight: 500
+          }}
         >
           <Terminal size={12} color="#8baeff" />
           <span>
@@ -122,6 +162,19 @@ export default function StatusBar({
             className="status-bar-item status-bar-pill is-waiting animate-pulse"
             onClick={handleJumpToWaiting}
             title={`${waitingTerminals.length} agent(s) waiting for input/approval. Click to jump.`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '3px 8px',
+              borderRadius: '5px',
+              backgroundColor: 'rgba(245, 158, 11, 0.15)',
+              border: '1px solid rgba(245, 158, 11, 0.4)',
+              color: '#f59e0b',
+              cursor: 'pointer',
+              fontSize: '11px',
+              fontWeight: 600
+            }}
           >
             <AlertCircle size={12} color="#f59e0b" />
             <span>{waitingTerminals.length} Blocked</span>
@@ -130,76 +183,307 @@ export default function StatusBar({
           <div
             className="status-bar-item status-bar-pill is-working"
             title={`${workingTerminals.length} agent(s) actively working.`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '3px 8px',
+              borderRadius: '5px',
+              backgroundColor: 'rgba(16, 185, 129, 0.12)',
+              border: '1px solid rgba(16, 185, 129, 0.3)',
+              color: '#10b981',
+              fontSize: '11px',
+              fontWeight: 500
+            }}
           >
             <Loader2 size={12} className="animate-spin" color="#10b981" />
             <span>{workingTerminals.length} Working</span>
           </div>
         ) : (
-          <div className="status-bar-item status-bar-pill is-idle" title="All agents idle">
-            <span className="status-bar-dot" />
+          <div
+            className="status-bar-item status-bar-pill is-idle"
+            title="All agents idle"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '3px 8px',
+              borderRadius: '5px',
+              backgroundColor: 'rgba(255, 255, 255, 0.03)',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              color: '#94a3b8',
+              fontSize: '11px'
+            }}
+          >
+            <span
+              style={{
+                width: '6px',
+                height: '6px',
+                borderRadius: '50%',
+                backgroundColor: '#10b981'
+              }}
+            />
             <span>Swarm Ready</span>
           </div>
         )}
 
-        <button
-          type="button"
-          className="status-bar-item status-mode-badge"
-          onClick={() => window.dispatchEvent(new CustomEvent('nexus-cycle-mode'))}
-          title="Current workspace mode. Click to cycle workspaces (Code, Agent, Chat, API, Notes, Usage)."
-          style={{ cursor: 'pointer', background: 'transparent', border: 'none', padding: 0 }}
+        {/* Workspace Quick-Switcher Icons */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '2px',
+            padding: '2px 4px',
+            backgroundColor: 'rgba(255, 255, 255, 0.03)',
+            borderRadius: '6px',
+            border: '1px solid rgba(255, 255, 255, 0.06)'
+          }}
         >
-          <Activity size={11} />
-          <span>{modeLabel}</span>
-        </button>
+          {[
+            { mode: 'code' as const, icon: TerminalSquare, label: 'Code Grid (⌘1)' },
+            { mode: 'agent' as const, icon: Bot, label: 'Agent Dashboard (⌘2)' },
+            { mode: 'chat' as const, icon: Globe, label: 'AI Web Chat (⌘3)' },
+            { mode: 'api' as const, icon: Send, label: 'API Studio (⌘4)' },
+            { mode: 'notes' as const, icon: NotebookPen, label: 'Notes (⌘5)' }
+          ].map((app) => {
+            const Icon = app.icon
+            const isActive = state.mode === app.mode
+            return (
+              <button
+                key={app.mode}
+                type="button"
+                onClick={() => dispatch({ type: 'SET_MODE', mode: app.mode })}
+                title={app.label}
+                style={{
+                  background: isActive ? 'rgba(139, 174, 255, 0.22)' : 'transparent',
+                  border: isActive
+                    ? '1px solid rgba(139, 174, 255, 0.45)'
+                    : '1px solid transparent',
+                  borderRadius: '4px',
+                  color: isActive ? '#8baeff' : '#64748b',
+                  padding: '3px 6px',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  transition: 'all 120ms ease'
+                }}
+              >
+                <Icon size={12} />
+              </button>
+            )
+          })}
+        </div>
       </div>
 
-      {/* Center: Active Terminal Working Directory & AI Account */}
-      <div className="status-bar-section status-bar-center">
+      {/* Center: Docked Sessions Drawer & Active Folder */}
+      <div
+        className="status-bar-section status-bar-center"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          overflowX: 'auto',
+          maxWidth: '55%',
+          scrollbarWidth: 'none'
+        }}
+      >
+        {/* Docked Sessions Drawer (Clean, neat pills) */}
+        {state.dockedSessionIds.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '2px 6px',
+              backgroundColor: 'rgba(139, 174, 255, 0.06)',
+              border: '1px solid rgba(139, 174, 255, 0.2)',
+              borderRadius: '6px',
+              flexShrink: 0
+            }}
+          >
+            <span
+              style={{
+                fontSize: '10.5px',
+                color: '#8baeff',
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '3px'
+              }}
+            >
+              <ArrowDownToLine size={11} /> Docked ({state.dockedSessionIds.length}):
+            </span>
+            {state.dockedSessionIds.map((id) => {
+              const session = state.terminals.find((t) => t.id === id)
+              if (!session) return null
+              const isWaiting = session.agentState?.status === 'waiting'
+              const isWorking = session.agentState?.status === 'working'
+              const statusColor = isWaiting ? '#f59e0b' : isWorking ? '#10b981' : '#64748b'
+
+              return (
+                <div
+                  key={id}
+                  onClick={() => {
+                    dispatch({ type: 'SET_MODE', mode: 'code' })
+                    dispatch({ type: 'UNDOCK_SESSION', id })
+                    dispatch({ type: 'SET_ACTIVE_SESSION', id })
+                  }}
+                  title={`Click to restore ${session.name} to active workspace grid`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '2px 6px',
+                    borderRadius: '4px',
+                    backgroundColor: isWaiting
+                      ? 'rgba(245, 158, 11, 0.15)'
+                      : 'rgba(255, 255, 255, 0.05)',
+                    border: isWaiting
+                      ? '1px solid rgba(245, 158, 11, 0.45)'
+                      : '1px solid rgba(255, 255, 255, 0.1)',
+                    color: isWaiting ? '#f59e0b' : '#cbd5e1',
+                    fontSize: '10.5px',
+                    fontWeight: 500,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '6px',
+                      height: '6px',
+                      borderRadius: '50%',
+                      backgroundColor: statusColor,
+                      boxShadow: isWaiting || isWorking ? `0 0 6px ${statusColor}` : 'none'
+                    }}
+                  />
+                  <span>{session.name}</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      dispatch({ type: 'REMOVE_TERMINAL', id })
+                    }}
+                    title="Close session"
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#64748b',
+                      padding: 0,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      marginLeft: '2px'
+                    }}
+                    onMouseOver={(e) => (e.currentTarget.style.color = '#f87171')}
+                    onMouseOut={(e) => (e.currentTarget.style.color = '#64748b')}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Active Session Directory */}
         {activeTerminal && (
           <button
             type="button"
             className="status-bar-cwd-pill"
             onClick={copyActivePath}
             title="Click to copy active terminal working directory"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '3px 8px',
+              borderRadius: '5px',
+              backgroundColor: 'rgba(255, 255, 255, 0.03)',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              color: '#94a3b8',
+              fontSize: '11px',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap'
+            }}
           >
             {copiedPath ? <Check size={11} color="#10b981" /> : <Copy size={11} color="#94a3b8" />}
-            <span className="status-bar-path">{activeTerminal.cwd || '~'}</span>
-            {copiedPath && <span className="status-bar-copied">Copied!</span>}
+            <span style={{ color: '#cbd5e1' }}>{activeTerminal.cwd || '~'}</span>
+            {copiedPath && (
+              <span style={{ color: '#10b981', fontWeight: 600, fontSize: '10.5px' }}>Copied!</span>
+            )}
           </button>
         )}
 
-        {activeAccount ? (
+        {activeAccount && (
           <div
-            className="status-bar-account-badge"
-            title={`Active account: ${activeAccount.name} (${activeAccount.providerId})`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 7px',
+              borderRadius: '4px',
+              backgroundColor: 'rgba(139, 174, 255, 0.08)',
+              border: '1px solid rgba(139, 174, 255, 0.2)',
+              color: '#8baeff',
+              fontSize: '11px',
+              fontWeight: 500,
+              whiteSpace: 'nowrap'
+            }}
           >
-            <span>
-              {activeAccount.providerId === 'claude'
-                ? '🧠'
-                : activeAccount.providerId === 'chatgpt'
-                  ? '🤖'
-                  : activeAccount.providerId === 'gemini' ||
-                      (activeAccount.providerId as string) === 'antigravity'
-                    ? '💎'
-                    : '🦁'}
-            </span>
             <span>{activeAccount.name}</span>
           </div>
-        ) : activeTerminal ? (
-          <div className="status-bar-account-badge" title="Standard shell without AI credentials">
-            <span>🌐</span>
-            <span>System Shell</span>
-          </div>
-        ) : null}
+        )}
       </div>
 
-      {/* Right: Keyboard Shortcuts Cheatsheet & Tools */}
-      <div className="status-bar-section status-bar-right">
+      {/* Right: Keyboard Shortcuts & Tools */}
+      <div
+        className="status-bar-section status-bar-right"
+        style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            if (onOpenClipboardHistory) {
+              onOpenClipboardHistory()
+            } else {
+              window.dispatchEvent(new CustomEvent('nexus-open-clipboard-history'))
+            }
+          }}
+          title="Clipboard History (⌘⇧V)"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '3px',
+            padding: '2px 6px',
+            borderRadius: '4px',
+            backgroundColor: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+            color: '#94a3b8',
+            fontSize: '10.5px',
+            cursor: 'pointer'
+          }}
+        >
+          <ClipboardList size={11} color="#8baeff" />
+          <span>Clips</span>
+        </button>
+
         <button
           type="button"
           className="status-bar-shortcut-btn"
           onClick={onOpenPalette}
           title="Command Menu (⌘K)"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '2px',
+            padding: '2px 5px',
+            borderRadius: '4px',
+            backgroundColor: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+            color: '#94a3b8',
+            fontSize: '10px',
+            cursor: 'pointer'
+          }}
         >
           <Command size={10} />
           <span>K</span>
@@ -210,6 +494,18 @@ export default function StatusBar({
           className="status-bar-shortcut-btn"
           onClick={onToggleSidebar}
           title="Toggle Sidebar (⌘B)"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '2px',
+            padding: '2px 5px',
+            borderRadius: '4px',
+            backgroundColor: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+            color: '#94a3b8',
+            fontSize: '10px',
+            cursor: 'pointer'
+          }}
         >
           <Command size={10} />
           <span>B</span>
@@ -220,6 +516,16 @@ export default function StatusBar({
           className="status-bar-shortcut-btn"
           onClick={onToggleFocus}
           title="Toggle Focus / Full (⌘⇧F)"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            padding: '2px 5px',
+            borderRadius: '4px',
+            backgroundColor: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+            color: '#94a3b8',
+            cursor: 'pointer'
+          }}
         >
           <Maximize2 size={10} />
         </button>
@@ -232,23 +538,51 @@ export default function StatusBar({
             else window.dispatchEvent(new CustomEvent('nexus-open-port-manager'))
           }}
           title="Inspect & Kill Active Dev Ports (3000, 5173, etc.)"
-          style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '0 6px' }}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '4px',
+            padding: '2px 6px',
+            borderRadius: '4px',
+            backgroundColor: 'rgba(96, 165, 250, 0.1)',
+            border: '1px solid rgba(96, 165, 250, 0.25)',
+            color: '#60a5fa',
+            fontSize: '10px',
+            fontWeight: 600,
+            cursor: 'pointer'
+          }}
         >
           <Server size={11} color="#60a5fa" />
-          <span style={{ fontSize: '10px', color: '#60a5fa', fontWeight: 600 }}>Ports</span>
+          <span>Ports</span>
         </button>
 
         <button
           type="button"
-          className={`status-bar-tool-btn ${state.keepAwake ? 'is-active' : ''}`}
+          className={`status-bar-tool-btn ${effectiveKeepAwake ? 'is-active' : ''}`}
           onClick={handleToggleKeepAwake}
           title={
             state.keepAwake
-              ? 'Keep-Awake Active (Sleep prevented)'
-              : 'Keep-Awake Off (Click to prevent sleep)'
+              ? 'Caffeine (Keep-Awake) ON — Click to disable and allow Mac sleep'
+              : scopedPreventSleepCount > 0
+                ? `Run-When-Away active for ${scopedPreventSleepCount} running session(s) — Click to disable sleep prevention`
+                : 'Caffeine (Keep-Awake) OFF — Click to prevent Mac sleep'
           }
+          aria-pressed={effectiveKeepAwake}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            padding: '3px 6px',
+            borderRadius: '4px',
+            backgroundColor: effectiveKeepAwake
+              ? 'rgba(245, 158, 11, 0.18)'
+              : 'rgba(255, 255, 255, 0.04)',
+            border: effectiveKeepAwake
+              ? '1px solid rgba(245, 158, 11, 0.5)'
+              : '1px solid rgba(255, 255, 255, 0.08)',
+            cursor: 'pointer'
+          }}
         >
-          <Coffee size={12} color={state.keepAwake ? '#f59e0b' : '#94a3b8'} />
+          <Coffee size={12} color={effectiveKeepAwake ? '#f59e0b' : '#94a3b8'} />
         </button>
       </div>
     </footer>

@@ -27,15 +27,15 @@ export default function AttentionNotificationToast(): JSX.Element | null {
   const target = sortedAlerts[0]
   const isWaiting = target.agentState?.status === 'waiting'
 
-  // Determine provider subscription details
-  const matchedAccount = state.aiAccounts.find(
-    (acc) => acc.id === target.accountId || acc.providerId === target.providerId
-  )
+  // Determine provider subscription details (strictly match ID before provider fallback)
+  const matchedAccount =
+    (target.accountId ? state.aiAccounts.find((acc) => acc.id === target.accountId) : undefined) ||
+    state.aiAccounts.find((acc) => acc.providerId === target.providerId)
   const providerLabel = (() => {
+    if (matchedAccount) return matchedAccount.name
     if (target.providerId === 'claude') return 'Claude Pro'
     if (target.providerId === 'chatgpt') return 'ChatGPT Plus'
     if (target.providerId === 'gemini') return 'Gemini Advanced'
-    if (matchedAccount) return matchedAccount.name
     return target.providerId ? target.providerId.toUpperCase() : 'AI Agent'
   })()
 
@@ -48,6 +48,20 @@ export default function AttentionNotificationToast(): JSX.Element | null {
 
   const handleApprove = (): void => {
     window.electron.ipcRenderer.send('pty-write', target.id, 'y\r')
+    dispatch({
+      type: 'UPDATE_TERMINAL_AGENT_STATE',
+      id: target.id,
+      agentState: {
+        status: 'working',
+        lastActiveAt: Date.now(),
+        promptQuestion: undefined
+      }
+    })
+    setDismissedMap((prev) => ({ ...prev, [target.id]: Date.now() }))
+  }
+
+  const handleEnter = (): void => {
+    window.electron.ipcRenderer.send('pty-write', target.id, '\r')
     dispatch({
       type: 'UPDATE_TERMINAL_AGENT_STATE',
       id: target.id,
@@ -208,6 +222,26 @@ export default function AttentionNotificationToast(): JSX.Element | null {
 
         {isWaiting ? (
           <div style={{ display: 'flex', gap: '6px' }}>
+            <button
+              type="button"
+              onClick={handleEnter}
+              title="Send Enter (↵) to confirm"
+              style={{
+                backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                border: '1px solid rgba(56, 189, 248, 0.5)',
+                color: '#38bdf8',
+                padding: '4px 10px',
+                borderRadius: '5px',
+                fontSize: '11.5px',
+                fontWeight: 600,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}
+            >
+              ↵ Enter
+            </button>
             <button
               type="button"
               onClick={handleDeny}

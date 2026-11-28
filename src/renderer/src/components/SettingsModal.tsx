@@ -16,9 +16,22 @@ import {
   Star,
   Key,
   Eye,
-  EyeOff
+  EyeOff,
+  Download,
+  Upload,
+  Search,
+  CornerDownLeft,
+  Zap,
+  CheckCircle2
 } from 'lucide-react'
-import { AIAccount, DetectedCLI, CLIAccountAuth, getProviderCliLoginCommand } from '../types'
+import {
+  AIAccount,
+  DetectedCLI,
+  CLIAccountAuth,
+  UserRole,
+  UserStatus,
+  getProviderCliLoginCommand
+} from '../types'
 import { SubscriptionBadge } from './SubscriptionBadge'
 
 interface SettingsModalProps {
@@ -36,10 +49,10 @@ export default function SettingsModal({
   onOpenAccountLogin,
   onOpenTerminalWithAccount
 }: SettingsModalProps): JSX.Element {
-  const { dispatch } = useApp()
+  const { state, dispatch } = useApp()
   const dialogRef = useRef<HTMLDivElement>(null)
   useDialogFocus(dialogRef, () => dispatch({ type: 'SET_SHOW_SETTINGS', show: false }))
-  const [activeTab, setActiveTab] = useState<'accounts' | 'cli'>('accounts')
+  const [activeTab, setActiveTab] = useState<'accounts' | 'cli' | 'automation'>('accounts')
   const [accounts, setAccounts] = useState<AIAccount[]>([])
   const [detectedCLIs, setDetectedCLIs] = useState<DetectedCLI[]>([])
   const [accountStatuses, setAccountStatuses] = useState<Record<string, AccountLiveStatus>>({})
@@ -51,6 +64,8 @@ export default function SettingsModal({
   const [providerFilter, setProviderFilter] = useState<
     'all' | 'claude' | 'chatgpt' | 'gemini' | 'custom'
   >('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   // New account form state
   const [showAddForm, setShowAddForm] = useState(false)
@@ -58,6 +73,12 @@ export default function SettingsModal({
     'claude'
   )
   const [newName, setNewName] = useState('')
+  const [newDisplayName, setNewDisplayName] = useState('')
+  const [newEmail, setNewEmail] = useState('')
+  const [newRole, setNewRole] = useState<UserRole>('developer')
+  const [newSubscriptionTier, setNewSubscriptionTier] = useState('Pro')
+  const [newStatus, setNewStatus] = useState<UserStatus>('active')
+  const [newNotes, setNewNotes] = useState('')
   const [newUrl, setNewUrl] = useState('https://claude.ai')
   const [newCliConfigDir, setNewCliConfigDir] = useState('')
   const [newGoogleEmail, setNewGoogleEmail] = useState('')
@@ -68,6 +89,12 @@ export default function SettingsModal({
   // Inline editing state for existing accounts
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
+  const [editDisplayName, setEditDisplayName] = useState('')
+  const [editEmail, setEditEmail] = useState('')
+  const [editRole, setEditRole] = useState<UserRole>('developer')
+  const [editSubscriptionTier, setEditSubscriptionTier] = useState('')
+  const [editStatus, setEditStatus] = useState<UserStatus>('active')
+  const [editNotes, setEditNotes] = useState('')
   const [editUrl, setEditUrl] = useState('')
   const [editCliConfigDir, setEditCliConfigDir] = useState('')
   const [editGoogleEmail, setEditGoogleEmail] = useState('')
@@ -87,10 +114,27 @@ export default function SettingsModal({
     name: string
   ): string => {
     const slug = name.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'account'
-    if (provider === 'claude') return `~/.claude-${slug}`
-    if (provider === 'chatgpt') return `~/.codex-${slug}`
-    if (provider === 'gemini') return `~/.gemini-${slug}`
-    return ''
+    const prefix =
+      provider === 'claude'
+        ? '~/.claude-'
+        : provider === 'chatgpt'
+          ? '~/.codex-'
+          : provider === 'gemini'
+            ? '~/.gemini-'
+            : ''
+    if (!prefix) return ''
+    const used = new Set(
+      [...accounts, ...state.aiAccounts]
+        .map((a) => (a.cliConfigDir || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+    let candidate = `${prefix}${slug}`
+    let suffix = 2
+    while (used.has(candidate.toLowerCase())) {
+      candidate = `${prefix}${slug}-${suffix}`
+      suffix++
+    }
+    return candidate
   }
 
   const refreshStatuses = useCallback(async (accs: AIAccount[]): Promise<void> => {
@@ -201,18 +245,31 @@ export default function SettingsModal({
       id: `acc-${slug}-${Date.now()}`,
       providerId: newProvider,
       name,
+      displayName: newDisplayName.trim() || undefined,
+      email: newEmail.trim() || newGoogleEmail.trim() || undefined,
+      role: newRole,
+      subscriptionTier: newSubscriptionTier.trim() || undefined,
+      status: newStatus,
       url: url.toString(),
       partition: `persist:account-${slug}-${Date.now()}`,
       cliConfigDir: newCliConfigDir.trim() || computeDefaultConfigDir(newProvider, newName),
-      googleEmail: newGoogleEmail.trim() || undefined,
+      googleEmail: newGoogleEmail.trim() || newEmail.trim() || undefined,
+      notes: newNotes.trim() || undefined,
       envVars: Object.keys(envVars).length > 0 ? envVars : undefined,
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      lastActiveAt: Date.now()
     }
 
     try {
       if (!(await window.api.saveAIAccount(newAccount))) throw new Error('Account was not saved')
       setShowAddForm(false)
       setNewName('')
+      setNewDisplayName('')
+      setNewEmail('')
+      setNewRole('developer')
+      setNewSubscriptionTier('Pro')
+      setNewStatus('active')
+      setNewNotes('')
       setNewCliConfigDir('')
       setNewGoogleEmail('')
       setNewEnvVars([])
@@ -250,16 +307,29 @@ export default function SettingsModal({
     const updated: AIAccount = {
       ...acc,
       name: editName.trim() || acc.name,
+      displayName: editDisplayName.trim() || undefined,
+      email: editEmail.trim() || editGoogleEmail.trim() || undefined,
+      role: editRole,
+      subscriptionTier: editSubscriptionTier.trim() || undefined,
+      status: editStatus,
+      notes: editNotes.trim() || undefined,
       url: url.toString(),
       cliConfigDir: editCliConfigDir.trim() || acc.cliConfigDir,
-      googleEmail: editGoogleEmail.trim() || undefined,
-      envVars: Object.keys(envVars).length > 0 ? envVars : undefined
+      googleEmail: editGoogleEmail.trim() || editEmail.trim() || undefined,
+      envVars: Object.keys(envVars).length > 0 ? envVars : undefined,
+      lastActiveAt: Date.now()
     }
     setBusyAccountId(acc.id)
     try {
       if (!(await window.api.saveAIAccount(updated))) throw new Error('Account was not saved')
       setEditingAccountId(null)
       setEditName('')
+      setEditDisplayName('')
+      setEditEmail('')
+      setEditRole('developer')
+      setEditSubscriptionTier('')
+      setEditStatus('active')
+      setEditNotes('')
       setEditUrl('')
       setEditCliConfigDir('')
       setEditGoogleEmail('')
@@ -274,6 +344,40 @@ export default function SettingsModal({
     } finally {
       setBusyAccountId(null)
     }
+  }
+
+  const handleExportAccounts = async (): Promise<void> => {
+    try {
+      const data = await window.api.exportAccounts()
+      const blob = new Blob([data], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `nexus-accounts-backup-${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      setFeedback({ message: 'Accounts exported successfully.', error: false })
+    } catch {
+      setFeedback({ message: 'Could not export accounts.', error: true })
+    }
+  }
+
+  const handleImportAccounts = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      const res = await window.api.importAccounts(text)
+      if (res.success) {
+        await loadData()
+        setFeedback({ message: `Imported ${res.count} account(s) successfully.`, error: false })
+      } else {
+        setFeedback({ message: res.error || 'Import failed.', error: true })
+      }
+    } catch {
+      setFeedback({ message: 'Invalid JSON file format.', error: true })
+    }
+    e.target.value = ''
   }
 
   const deleteAccount = async (id: string): Promise<void> => {
@@ -313,9 +417,54 @@ export default function SettingsModal({
   }
 
   const filteredAccounts = accounts.filter((acc) => {
-    if (providerFilter === 'all') return true
-    return acc.providerId === providerFilter
+    if (providerFilter !== 'all' && acc.providerId !== providerFilter) return false
+    if (!searchQuery.trim()) return true
+    const q = searchQuery.toLowerCase()
+    return (
+      acc.name.toLowerCase().includes(q) ||
+      (acc.displayName && acc.displayName.toLowerCase().includes(q)) ||
+      (acc.email && acc.email.toLowerCase().includes(q)) ||
+      (acc.role && acc.role.toLowerCase().includes(q)) ||
+      (acc.subscriptionTier && acc.subscriptionTier.toLowerCase().includes(q)) ||
+      (acc.cliConfigDir && acc.cliConfigDir.toLowerCase().includes(q)) ||
+      (acc.notes && acc.notes.toLowerCase().includes(q))
+    )
   })
+
+  // Admin stats
+  const activeWebCount = accounts.filter(
+    (a) => accountStatuses[a.id]?.webAuth?.isAuthenticated
+  ).length
+  const activeCliCount = accounts.filter((a) => accountStatuses[a.id]?.cliAuth?.loggedIn).length
+  const defaultAccountsCount = accounts.filter((a) => a.isDefault).length
+
+  const handleSendEnterToSession = (terminalId: string): void => {
+    window.electron.ipcRenderer.send('pty-write', terminalId, '\r')
+    setFeedback({ message: 'Enter key signal sent to session.', error: false })
+  }
+
+  const handleSendEnterToAllWaiting = (): void => {
+    const waiting = state.terminals.filter((t) => t.agentState?.status === 'waiting')
+    if (waiting.length === 0) {
+      setFeedback({ message: 'No waiting agents detected.', error: false })
+      return
+    }
+    waiting.forEach((t) => window.electron.ipcRenderer.send('pty-write', t.id, '\r'))
+    setFeedback({
+      message: `Sent Enter signal to ${waiting.length} waiting agent(s).`,
+      error: false
+    })
+  }
+
+  const handleToggleAllAutoEnter = (enable: boolean): void => {
+    state.terminals.forEach((t) => {
+      dispatch({ type: 'TOGGLE_TERMINAL_AUTO_ENTER', id: t.id, enabled: enable })
+    })
+    setFeedback({
+      message: `Auto-Enter ${enable ? 'enabled' : 'disabled'} for all ${state.terminals.length} session(s).`,
+      error: false
+    })
+  }
 
   return (
     <div
@@ -336,14 +485,22 @@ export default function SettingsModal({
         if (e.target === e.currentTarget) dispatch({ type: 'SET_SHOW_SETTINGS', show: false })
       }}
     >
+      <input
+        type="file"
+        ref={fileInputRef}
+        style={{ display: 'none' }}
+        accept=".json"
+        onChange={handleImportAccounts}
+      />
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="AI accounts and workspace settings"
+        aria-label="Admin & AI accounts settings"
         style={{
-          width: '680px',
-          maxHeight: '85vh',
+          width: '850px',
+          maxWidth: '94vw',
+          maxHeight: '88vh',
           backgroundColor: '#141418',
           borderRadius: '16px',
           border: '1px solid rgba(255,255,255,0.1)',
@@ -365,13 +522,13 @@ export default function SettingsModal({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '20px' }}>⚙️</span>
+            <span style={{ fontSize: '20px' }}>🛡️</span>
             <div>
               <h4 style={{ color: '#fff', margin: 0, fontSize: '15px', fontWeight: 600 }}>
-                Nexus · AI Accounts & Workspace Settings
+                Nexus · Admin & User Management Panel
               </h4>
               <p style={{ margin: '2px 0 0', fontSize: '12px', color: '#9ba8b8' }}>
-                Provider sign-in · Separate web sessions and CLI profiles on your disk
+                User administration, AI provider multi-logins, isolated CLI directories & automation policies
               </p>
             </div>
           </div>
@@ -414,9 +571,10 @@ export default function SettingsModal({
             {[
               {
                 id: 'accounts' as const,
-                label: `🌐 AI Accounts & Sign-in (${accounts.length})`
+                label: `👥 Admin & Users (${accounts.length})`
               },
-              { id: 'cli' as const, label: `🖥 CLI Tools Detected (${detectedCLIs.length})` }
+              { id: 'cli' as const, label: `🖥 CLI Registry (${detectedCLIs.length})` },
+              { id: 'automation' as const, label: `⚡ Session Auto-Enter` }
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -439,26 +597,71 @@ export default function SettingsModal({
             ))}
           </div>
 
-          {activeTab === 'accounts' && (
-            <button
-              onClick={() => refreshStatuses(accounts)}
-              disabled={isRefreshing}
-              title="Refresh live login status"
-              style={{
-                background: 'transparent',
-                border: 'none',
-                color: isRefreshing ? '#8baeff' : '#777',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                fontSize: '12px'
-              }}
-            >
-              <RefreshCw size={12} className={isRefreshing ? 'spin' : ''} />
-              <span>{isRefreshing ? 'Checking...' : 'Refresh Status'}</span>
-            </button>
-          )}
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {activeTab === 'accounts' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportAccounts}
+                  title="Export accounts as JSON file"
+                  style={{
+                    background: 'rgba(255,255,255,0.04)',
+                    border: '1px solid rgba(255,255,255,0.1)',
+                    color: '#9ba8b8',
+                    padding: '4px 10px',
+                    borderRadius: '5px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    fontSize: '12px'
+                  }}
+                >
+                  <Download size={12} />
+                  <span>Export</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Import accounts from JSON file"
+                  style={{
+                    background: 'rgba(255,255,255,0.04)',
+                    border: '1px solid rgba(255,255,255,0.1)',
+                    color: '#9ba8b8',
+                    padding: '4px 10px',
+                    borderRadius: '5px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    fontSize: '12px'
+                  }}
+                >
+                  <Upload size={12} />
+                  <span>Import</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => refreshStatuses(accounts)}
+                  disabled={isRefreshing}
+                  title="Refresh live login status"
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: isRefreshing ? '#8baeff' : '#777',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    fontSize: '12px'
+                  }}
+                >
+                  <RefreshCw size={12} className={isRefreshing ? 'spin' : ''} />
+                  <span>{isRefreshing ? 'Checking...' : 'Refresh Status'}</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         {/* Content Area */}
@@ -490,21 +693,123 @@ export default function SettingsModal({
                 </div>
               </div>
 
-              {/* Sub-header with Filter and Add Button */}
+              {/* Admin Stat Overview Cards */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(4, 1fr)',
+                  gap: '10px',
+                  marginBottom: '16px'
+                }}
+              >
+                <div
+                  style={{
+                    backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '8px',
+                    padding: '10px 12px'
+                  }}
+                >
+                  <span style={{ fontSize: '11px', color: '#888', display: 'block' }}>
+                    Registered Users
+                  </span>
+                  <strong style={{ fontSize: '18px', color: '#fff', fontWeight: 700 }}>
+                    {accounts.length}
+                  </strong>
+                </div>
+                <div
+                  style={{
+                    backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '8px',
+                    padding: '10px 12px'
+                  }}
+                >
+                  <span style={{ fontSize: '11px', color: '#888', display: 'block' }}>
+                    Web Sessions Active
+                  </span>
+                  <strong style={{ fontSize: '18px', color: '#81c784', fontWeight: 700 }}>
+                    {activeWebCount}
+                  </strong>
+                </div>
+                <div
+                  style={{
+                    backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '8px',
+                    padding: '10px 12px'
+                  }}
+                >
+                  <span style={{ fontSize: '11px', color: '#888', display: 'block' }}>
+                    CLI Profiles Auth
+                  </span>
+                  <strong style={{ fontSize: '18px', color: '#8baeff', fontWeight: 700 }}>
+                    {activeCliCount}
+                  </strong>
+                </div>
+                <div
+                  style={{
+                    backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '8px',
+                    padding: '10px 12px'
+                  }}
+                >
+                  <span style={{ fontSize: '11px', color: '#888', display: 'block' }}>
+                    Default Providers
+                  </span>
+                  <strong style={{ fontSize: '18px', color: '#ffd54f', fontWeight: 700 }}>
+                    {defaultAccountsCount}
+                  </strong>
+                </div>
+              </div>
+
+              {/* Sub-header with Filter, Search and Add Button */}
               <div
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
-                  marginBottom: '14px'
+                  marginBottom: '14px',
+                  gap: '10px',
+                  flexWrap: 'wrap'
                 }}
               >
-                <div style={{ display: 'flex', gap: '4px' }}>
+                <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      backgroundColor: 'rgba(255,255,255,0.05)',
+                      border: '1px solid rgba(255,255,255,0.1)',
+                      borderRadius: '5px',
+                      padding: '3px 8px',
+                      marginRight: '6px'
+                    }}
+                  >
+                    <Search size={13} color="#888" />
+                    <input
+                      type="text"
+                      placeholder="Search users, email, role..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: '#fff',
+                        fontSize: '12px',
+                        outline: 'none',
+                        width: '180px'
+                      }}
+                    />
+                  </div>
                   {[
                     { id: 'all' as const, label: 'All' },
                     { id: 'claude' as const, label: '🧠 Claude' },
                     { id: 'chatgpt' as const, label: '🤖 ChatGPT' },
-                    { id: 'gemini' as const, label: '💎 Gemini' }
+                    { id: 'gemini' as const, label: '💎 Gemini' },
+                    { id: 'custom' as const, label: '🌐 Custom' }
                   ].map((filter) => (
                     <button
                       key={filter.id}
@@ -528,6 +833,7 @@ export default function SettingsModal({
                 </div>
 
                 <button
+                  type="button"
                   onClick={() => setShowAddForm(!showAddForm)}
                   style={{
                     display: 'flex',
@@ -540,10 +846,11 @@ export default function SettingsModal({
                     borderRadius: '6px',
                     fontSize: '13px',
                     fontWeight: 600,
-                    cursor: 'pointer'
+                    cursor: 'pointer',
+                    flexShrink: 0
                   }}
                 >
-                  <Plus size={14} /> Add Another Account
+                  <Plus size={14} /> Add User / Account
                 </button>
               </div>
 
@@ -668,6 +975,151 @@ export default function SettingsModal({
                     </div>
                   </div>
 
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', color: '#888', marginBottom: '4px' }}>
+                        User Full Name / Display Name
+                      </label>
+                      <input
+                        value={newDisplayName}
+                        onChange={(e) => setNewDisplayName(e.target.value)}
+                        placeholder="e.g. Loknath Surabhi"
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          backgroundColor: 'rgba(255,255,255,0.06)',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '6px',
+                          color: '#fff',
+                          fontSize: '13px',
+                          outline: 'none',
+                          boxSizing: 'border-box'
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', color: '#888', marginBottom: '4px' }}>
+                        User Email Address (Universal)
+                      </label>
+                      <input
+                        type="email"
+                        value={newEmail}
+                        onChange={(e) => {
+                          setNewEmail(e.target.value)
+                          if (newProvider === 'gemini') setNewGoogleEmail(e.target.value)
+                        }}
+                        placeholder="e.g. user@company.com"
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          backgroundColor: 'rgba(255,255,255,0.06)',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '6px',
+                          color: '#fff',
+                          fontSize: '13px',
+                          outline: 'none',
+                          boxSizing: 'border-box'
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', color: '#888', marginBottom: '4px' }}>
+                        User Role
+                      </label>
+                      <select
+                        value={newRole}
+                        onChange={(e) => setNewRole(e.target.value as UserRole)}
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          backgroundColor: '#1c1c22',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '6px',
+                          color: '#fff',
+                          fontSize: '13px',
+                          outline: 'none'
+                        }}
+                      >
+                        <option value="developer">Developer</option>
+                        <option value="admin">Administrator</option>
+                        <option value="analyst">Analyst</option>
+                        <option value="agent">Autonomous Agent</option>
+                        <option value="viewer">Viewer</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', color: '#888', marginBottom: '4px' }}>
+                        Subscription Tier
+                      </label>
+                      <input
+                        value={newSubscriptionTier}
+                        onChange={(e) => setNewSubscriptionTier(e.target.value)}
+                        placeholder="e.g. Pro, Team, Plus, Advanced"
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          backgroundColor: 'rgba(255,255,255,0.06)',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '6px',
+                          color: '#fff',
+                          fontSize: '13px',
+                          outline: 'none',
+                          boxSizing: 'border-box'
+                        }}
+                      />
+                    </div>
+
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', color: '#888', marginBottom: '4px' }}>
+                        Account Status
+                      </label>
+                      <select
+                        value={newStatus}
+                        onChange={(e) => setNewStatus(e.target.value as UserStatus)}
+                        style={{
+                          width: '100%',
+                          padding: '8px 10px',
+                          backgroundColor: '#1c1c22',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '6px',
+                          color: '#fff',
+                          fontSize: '13px',
+                          outline: 'none'
+                        }}
+                      >
+                        <option value="active">Active</option>
+                        <option value="pending_auth">Pending Auth</option>
+                        <option value="inactive">Inactive</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', color: '#888', marginBottom: '4px' }}>
+                      Admin Notes & Description
+                    </label>
+                    <input
+                      value={newNotes}
+                      onChange={(e) => setNewNotes(e.target.value)}
+                      placeholder="e.g. Internal team account, production credentials"
+                      style={{
+                        width: '100%',
+                        padding: '6px 10px',
+                        backgroundColor: 'rgba(255,255,255,0.06)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        borderRadius: '6px',
+                        color: '#fff',
+                        fontSize: '12px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                  </div>
+
                   <div>
                     <label htmlFor="new-account-url" className="settings-field-label">
                       Website URL
@@ -738,22 +1190,6 @@ export default function SettingsModal({
                       other accounts.
                     </span>
                   </div>
-
-                  {newProvider === 'gemini' && (
-                    <div>
-                      <label className="settings-field-label">Account Google Email (Optional)</label>
-                      <input
-                        type="email"
-                        value={newGoogleEmail}
-                        onChange={(e) => setNewGoogleEmail(e.target.value)}
-                        placeholder="e.g. user@gmail.com"
-                        className="settings-text-input"
-                      />
-                      <span className="settings-field-help">
-                        Used by Antigravity CLI (agy) and Google Cloud SDK to isolate this Gemini profile.
-                      </span>
-                    </div>
-                  )}
 
                   {/* Custom Environment Variables & Secrets */}
                   <div
@@ -1011,12 +1447,62 @@ export default function SettingsModal({
                         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                           <span style={{ fontSize: '22px' }}>{icon}</span>
                           <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                               <span style={{ color: '#fff', fontSize: '14px', fontWeight: 600 }}>
-                                {acc.name}
+                                {acc.displayName ? `${acc.displayName} (${acc.name})` : acc.name}
                               </span>
+                              {acc.role && (
+                                <span
+                                  style={{
+                                    fontSize: '10px',
+                                    color:
+                                      acc.role === 'admin'
+                                        ? '#ffd54f'
+                                        : acc.role === 'developer'
+                                          ? '#81c784'
+                                          : acc.role === 'analyst'
+                                            ? '#4fc3f7'
+                                            : acc.role === 'agent'
+                                              ? '#ba68c8'
+                                              : '#bbb',
+                                    backgroundColor:
+                                      acc.role === 'admin'
+                                        ? 'rgba(255, 213, 79, 0.15)'
+                                        : acc.role === 'developer'
+                                          ? 'rgba(129, 199, 132, 0.15)'
+                                          : 'rgba(255, 255, 255, 0.08)',
+                                    border: '1px solid rgba(255, 255, 255, 0.15)',
+                                    padding: '1px 6px',
+                                    borderRadius: '4px',
+                                    fontWeight: 600,
+                                    textTransform: 'uppercase'
+                                  }}
+                                >
+                                  {acc.role}
+                                </span>
+                              )}
+                              {acc.status && (
+                                <span
+                                  style={{
+                                    fontSize: '10px',
+                                    color:
+                                      acc.status === 'active'
+                                        ? '#81c784'
+                                        : acc.status === 'pending_auth'
+                                          ? '#ffb74d'
+                                          : '#e57373',
+                                    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                                    padding: '1px 5px',
+                                    borderRadius: '4px',
+                                    fontWeight: 500
+                                  }}
+                                >
+                                  ● {acc.status === 'pending_auth' ? 'Pending Auth' : acc.status.toUpperCase()}
+                                </span>
+                              )}
                               <SubscriptionBadge
-                                type={status?.cliAuth?.subscriptionType || acc.usage?.tier}
+                                type={acc.subscriptionTier || status?.cliAuth?.subscriptionType || acc.usage?.tier}
                               />
                               <span
                                 style={{
@@ -1107,15 +1593,40 @@ export default function SettingsModal({
                                 fontSize: '12px',
                                 color: '#a3afbd',
                                 fontFamily: 'monospace',
-                                marginTop: '3px',
+                                marginTop: '4px',
                                 display: 'flex',
                                 alignItems: 'center',
-                                gap: '8px'
+                                gap: '8px',
+                                flexWrap: 'wrap'
                               }}
                             >
+                              {(acc.email || acc.googleEmail) && (
+                                <span
+                                  style={{
+                                    color: '#8baeff',
+                                    backgroundColor: 'rgba(117,157,255,0.08)',
+                                    padding: '1px 6px',
+                                    borderRadius: '4px'
+                                  }}
+                                >
+                                  ✉ {acc.email || acc.googleEmail}
+                                </span>
+                              )}
                               <span>{acc.url}</span>
                               <span>•</span>
                               <span style={{ color: '#555' }}>{acc.partition}</span>
+                              {acc.cliConfigDir && (
+                                <>
+                                  <span>•</span>
+                                  <span style={{ color: '#81c784' }}>{acc.cliConfigDir}</span>
+                                </>
+                              )}
+                              {acc.notes && (
+                                <>
+                                  <span>•</span>
+                                  <span style={{ color: '#aaa', fontStyle: 'italic' }}>📝 {acc.notes}</span>
+                                </>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1126,11 +1637,26 @@ export default function SettingsModal({
                             onClick={() => {
                               if (isEditing) {
                                 setEditingAccountId(null)
+                                setEditName('')
+                                setEditDisplayName('')
+                                setEditEmail('')
+                                setEditRole('developer')
+                                setEditSubscriptionTier('')
+                                setEditStatus('active')
+                                setEditNotes('')
+                                setEditUrl('')
+                                setEditCliConfigDir('')
                                 setEditGoogleEmail('')
                                 setEditEnvVars([])
                               } else {
                                 setEditingAccountId(acc.id)
                                 setEditName(acc.name)
+                                setEditDisplayName(acc.displayName || '')
+                                setEditEmail(acc.email || acc.googleEmail || '')
+                                setEditRole(acc.role || 'developer')
+                                setEditSubscriptionTier(acc.subscriptionTier || '')
+                                setEditStatus(acc.status || 'active')
+                                setEditNotes(acc.notes || '')
                                 setEditUrl(acc.url)
                                 setEditCliConfigDir(acc.cliConfigDir || '')
                                 setEditGoogleEmail(acc.googleEmail || '')
@@ -1434,27 +1960,31 @@ export default function SettingsModal({
                                 >
                                   <AlertCircle size={12} /> Not logged in
                                 </span>
-                                {onOpenTerminalWithAccount && (
-                                  <button
-                                    onClick={() => {
-                                      const loginCmd = getProviderCliLoginCommand(acc.providerId)
-                                      onOpenTerminalWithAccount(acc, loginCmd)
-                                      dispatch({ type: 'SET_SHOW_SETTINGS', show: false })
-                                    }}
-                                    style={{
-                                      padding: '2px 8px',
-                                      backgroundColor: 'rgba(76, 175, 80, 0.12)',
-                                      border: '1px solid rgba(76, 175, 80, 0.3)',
-                                      color: '#81c784',
-                                      borderRadius: '4px',
-                                      fontSize: '11px',
-                                      fontWeight: 500,
-                                      cursor: 'pointer'
-                                    }}
-                                  >
-                                    Login in Terminal ▶
-                                  </button>
-                                )}
+                                {onOpenTerminalWithAccount &&
+                                  getProviderCliLoginCommand(acc.providerId, acc) && (
+                                    <button
+                                      onClick={() => {
+                                        const loginCmd = getProviderCliLoginCommand(
+                                          acc.providerId,
+                                          acc
+                                        )
+                                        onOpenTerminalWithAccount(acc, loginCmd)
+                                        dispatch({ type: 'SET_SHOW_SETTINGS', show: false })
+                                      }}
+                                      style={{
+                                        padding: '2px 8px',
+                                        backgroundColor: 'rgba(76, 175, 80, 0.12)',
+                                        border: '1px solid rgba(76, 175, 80, 0.3)',
+                                        color: '#81c784',
+                                        borderRadius: '4px',
+                                        fontSize: '11px',
+                                        fontWeight: 500,
+                                        cursor: 'pointer'
+                                      }}
+                                    >
+                                      Login in Terminal ▶
+                                    </button>
+                                  )}
                               </div>
                             )}
                           </div>
@@ -1511,6 +2041,7 @@ export default function SettingsModal({
                             gap: '10px'
                           }}
                         >
+                          {/* Row 1: Account Identifier & Display Name */}
                           <div
                             style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}
                           >
@@ -1523,7 +2054,7 @@ export default function SettingsModal({
                                   marginBottom: '3px'
                                 }}
                               >
-                                Account Name
+                                Account ID / System Name
                               </label>
                               <input
                                 value={editName}
@@ -1539,6 +2070,189 @@ export default function SettingsModal({
                                   outline: 'none',
                                   boxSizing: 'border-box'
                                 }}
+                              />
+                            </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#8baeff',
+                                  display: 'block',
+                                  marginBottom: '3px'
+                                }}
+                              >
+                                Display Name (User / Profile)
+                              </label>
+                              <input
+                                value={editDisplayName}
+                                onChange={(e) => setEditDisplayName(e.target.value)}
+                                placeholder="e.g. Alex Morgan"
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  backgroundColor: 'rgba(255,255,255,0.06)',
+                                  border: '1px solid rgba(117,157,255,0.3)',
+                                  borderRadius: '4px',
+                                  color: '#fff',
+                                  fontSize: '12px',
+                                  outline: 'none',
+                                  boxSizing: 'border-box'
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Row 2: Universal Email & Subscription Tier */}
+                          <div
+                            style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}
+                          >
+                            <div>
+                              <label
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#8baeff',
+                                  display: 'block',
+                                  marginBottom: '3px'
+                                }}
+                              >
+                                Universal User Email
+                              </label>
+                              <input
+                                type="email"
+                                value={editEmail}
+                                onChange={(e) => {
+                                  setEditEmail(e.target.value)
+                                  setEditGoogleEmail(e.target.value)
+                                }}
+                                placeholder="user@company.com"
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  backgroundColor: 'rgba(255,255,255,0.06)',
+                                  border: '1px solid rgba(255,255,255,0.1)',
+                                  borderRadius: '4px',
+                                  color: '#8baeff',
+                                  fontSize: '12px',
+                                  outline: 'none',
+                                  boxSizing: 'border-box'
+                                }}
+                              />
+                            </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#888',
+                                  display: 'block',
+                                  marginBottom: '3px'
+                                }}
+                              >
+                                Subscription Tier
+                              </label>
+                              <input
+                                value={editSubscriptionTier}
+                                onChange={(e) => setEditSubscriptionTier(e.target.value)}
+                                placeholder="e.g. Pro, Team, Enterprise, Max"
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  backgroundColor: 'rgba(255,255,255,0.06)',
+                                  border: '1px solid rgba(255,255,255,0.1)',
+                                  borderRadius: '4px',
+                                  color: '#fff',
+                                  fontSize: '12px',
+                                  outline: 'none',
+                                  boxSizing: 'border-box'
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Row 3: Role & Status */}
+                          <div
+                            style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}
+                          >
+                            <div>
+                              <label
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#888',
+                                  display: 'block',
+                                  marginBottom: '3px'
+                                }}
+                              >
+                                User Role
+                              </label>
+                              <select
+                                value={editRole}
+                                onChange={(e) => setEditRole(e.target.value as UserRole)}
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  backgroundColor: 'rgba(255,255,255,0.06)',
+                                  border: '1px solid rgba(255,255,255,0.1)',
+                                  borderRadius: '4px',
+                                  color: '#fff',
+                                  fontSize: '12px',
+                                  outline: 'none',
+                                  boxSizing: 'border-box'
+                                }}
+                              >
+                                <option value="admin">Admin (Full Access & Settings)</option>
+                                <option value="developer">Developer (Terminals & APIs)</option>
+                                <option value="analyst">Analyst (Web Chat & Prompts)</option>
+                                <option value="agent">Agent (Autonomous Runner)</option>
+                                <option value="viewer">Viewer (Read Only)</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#888',
+                                  display: 'block',
+                                  marginBottom: '3px'
+                                }}
+                              >
+                                Account Status
+                              </label>
+                              <select
+                                value={editStatus}
+                                onChange={(e) => setEditStatus(e.target.value as UserStatus)}
+                                style={{
+                                  width: '100%',
+                                  padding: '6px 8px',
+                                  backgroundColor: 'rgba(255,255,255,0.06)',
+                                  border: '1px solid rgba(255,255,255,0.1)',
+                                  borderRadius: '4px',
+                                  color: '#fff',
+                                  fontSize: '12px',
+                                  outline: 'none',
+                                  boxSizing: 'border-box'
+                                }}
+                              >
+                                <option value="active">Active (Enabled)</option>
+                                <option value="pending_auth">Pending Authentication</option>
+                                <option value="inactive">Inactive (Disabled)</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {/* Row 4: Website URL & Profile Directory */}
+                          <div
+                            style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}
+                          >
+                            <div>
+                              <label className="settings-field-label">Website URL</label>
+                              <input
+                                aria-label={`Website URL for ${acc.name}`}
+                                type="url"
+                                value={editUrl}
+                                onChange={(e) => setEditUrl(e.target.value)}
+                                className="settings-text-input"
                               />
                             </div>
 
@@ -1579,29 +2293,15 @@ export default function SettingsModal({
                             </div>
                           </div>
 
+                          {/* Row 5: Admin Notes */}
                           <div>
-                            <label className="settings-field-label">Website URL</label>
+                            <label className="settings-field-label">Admin Notes & Comments</label>
                             <input
-                              aria-label={`Website URL for ${acc.name}`}
-                              type="url"
-                              value={editUrl}
-                              onChange={(e) => setEditUrl(e.target.value)}
+                              value={editNotes}
+                              onChange={(e) => setEditNotes(e.target.value)}
+                              placeholder="e.g. Primary team account, corporate billing, experimental agent role"
                               className="settings-text-input"
                             />
-                          </div>
-
-                          <div>
-                            <label className="settings-field-label">Account Email / Google SSO Email</label>
-                            <input
-                              type="email"
-                              value={editGoogleEmail}
-                              onChange={(e) => setEditGoogleEmail(e.target.value)}
-                              placeholder="e.g. user@gmail.com"
-                              className="settings-text-input"
-                            />
-                            <span className="settings-field-help">
-                              Used by Antigravity CLI (agy) and Google Cloud SDK to isolate this Gemini profile.
-                            </span>
                           </div>
 
                           {/* Custom Environment Variables & Secrets for Edit */}
@@ -1990,6 +2690,461 @@ export default function SettingsModal({
                   )
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Tab 3: Automation & Auto-Enter */}
+          {activeTab === 'automation' && (
+            <div>
+              {/* Info Banner */}
+              <div
+                style={{
+                  backgroundColor: 'rgba(255, 183, 77, 0.08)',
+                  border: '1px solid rgba(255, 183, 77, 0.25)',
+                  borderRadius: '10px',
+                  padding: '14px 16px',
+                  marginBottom: '16px',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '12px'
+                }}
+              >
+                <Zap size={20} color="#ffb74d" style={{ marginTop: '2px', flexShrink: 0 }} />
+                <div style={{ fontSize: '12px', color: '#ccc', lineHeight: 1.5 }}>
+                  <strong style={{ color: '#ffb74d' }}>
+                    Autonomous AI Prompt & File-Access Auto-Enter:
+                  </strong>{' '}
+                  CLI coding agents (Claude Code, OpenAI Codex, Antigravity, Aider) pause when
+                  requesting file writes, tool calls, or interactive prompt answers. When{' '}
+                  <strong style={{ color: '#81c784' }}>Auto-Enter</strong> is enabled, Nexus
+                  intelligently detects waiting prompts and automatically transmits an Enter (
+                  <code>\r</code>) or affirmative confirmation (<code>y\r</code>) after a 500ms
+                  buffer, preventing sessions from stalling.
+                </div>
+              </div>
+
+              {/* Action Toolbar */}
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '16px',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.02)',
+                  padding: '10px 14px',
+                  borderRadius: '10px',
+                  border: '1px solid rgba(255, 255, 255, 0.06)'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ fontSize: '13px', fontWeight: 600, color: '#fff' }}>
+                    Active Sessions ({state.terminals.length})
+                  </span>
+                  {state.terminals.some((t) => t.agentState?.status === 'waiting') && (
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        backgroundColor: 'rgba(255, 183, 77, 0.2)',
+                        color: '#ffb74d',
+                        border: '1px solid rgba(255, 183, 77, 0.4)',
+                        padding: '1px 7px',
+                        borderRadius: '4px',
+                        fontWeight: 600,
+                        animation: 'pulse 2s infinite'
+                      }}
+                    >
+                      ⚠️{' '}
+                      {
+                        state.terminals.filter((t) => t.agentState?.status === 'waiting')
+                          .length
+                      }{' '}
+                      Waiting for Input
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <button
+                    onClick={handleSendEnterToAllWaiting}
+                    disabled={!state.terminals.some((t) => t.agentState?.status === 'waiting')}
+                    title="Send Enter keystroke to all agents currently waiting for confirmation"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      padding: '6px 12px',
+                      backgroundColor: state.terminals.some((t) => t.agentState?.status === 'waiting')
+                        ? 'rgba(255, 183, 77, 0.25)'
+                        : 'rgba(255, 255, 255, 0.04)',
+                      border: state.terminals.some((t) => t.agentState?.status === 'waiting')
+                        ? '1px solid rgba(255, 183, 77, 0.5)'
+                        : '1px solid rgba(255, 255, 255, 0.08)',
+                      color: state.terminals.some((t) => t.agentState?.status === 'waiting')
+                        ? '#ffb74d'
+                        : '#777',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      cursor: state.terminals.some((t) => t.agentState?.status === 'waiting')
+                        ? 'pointer'
+                        : 'default'
+                    }}
+                  >
+                    <CornerDownLeft size={13} />
+                    <span>Send Enter to Waiting</span>
+                  </button>
+
+                  <button
+                    onClick={() => handleToggleAllAutoEnter(true)}
+                    disabled={state.terminals.length === 0}
+                    title="Enable Auto-Enter on all active terminal sessions"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      padding: '6px 12px',
+                      backgroundColor: 'rgba(129, 199, 132, 0.12)',
+                      border: '1px solid rgba(129, 199, 132, 0.3)',
+                      color: '#81c784',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 500,
+                      cursor: state.terminals.length > 0 ? 'pointer' : 'default'
+                    }}
+                  >
+                    <Zap size={13} />
+                    <span>Enable Auto-Enter All</span>
+                  </button>
+
+                  <button
+                    onClick={() => handleToggleAllAutoEnter(false)}
+                    disabled={state.terminals.length === 0}
+                    title="Disable Auto-Enter on all active terminal sessions"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      padding: '6px 12px',
+                      backgroundColor: 'rgba(255, 255, 255, 0.04)',
+                      border: '1px solid rgba(255, 255, 255, 0.1)',
+                      color: '#aaa',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 500,
+                      cursor: state.terminals.length > 0 ? 'pointer' : 'default'
+                    }}
+                  >
+                    <span>Disable All</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Terminal Sessions List */}
+              {state.terminals.length === 0 ? (
+                <div
+                  style={{
+                    padding: '36px 20px',
+                    textAlign: 'center',
+                    backgroundColor: 'rgba(255, 255, 255, 0.015)',
+                    borderRadius: '10px',
+                    border: '1px dashed rgba(255, 255, 255, 0.1)'
+                  }}
+                >
+                  <Terminal size={32} color="#555" style={{ marginBottom: '8px' }} />
+                  <div style={{ color: '#aaa', fontSize: '13px', fontWeight: 500 }}>
+                    No terminal sessions currently open.
+                  </div>
+                  <div style={{ color: '#666', fontSize: '12px', marginTop: '4px' }}>
+                    Launch an AI agent session from the top navigation bar or the Admin & Users tab.
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {state.terminals.map((t) => {
+                    const isWaiting = t.agentState?.status === 'waiting'
+                    const isWorking = t.agentState?.status === 'working'
+                    const isDone = t.agentState?.status === 'done'
+
+                    return (
+                      <div
+                        key={t.id}
+                        style={{
+                          padding: '12px 16px',
+                          borderRadius: '10px',
+                          backgroundColor: isWaiting
+                            ? 'rgba(255, 183, 77, 0.05)'
+                            : 'rgba(255, 255, 255, 0.02)',
+                          border: isWaiting
+                            ? '1px solid rgba(255, 183, 77, 0.3)'
+                            : '1px solid rgba(255, 255, 255, 0.06)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px'
+                        }}
+                      >
+                        {/* Top: Terminal info & status */}
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center'
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                            <span style={{ fontSize: '18px' }}>
+                              {t.providerId === 'claude'
+                                ? '🧠'
+                                : t.providerId === 'chatgpt'
+                                  ? '🤖'
+                                  : t.providerId === 'gemini'
+                                    ? '💎'
+                                    : '⚡'}
+                            </span>
+                            <div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <span style={{ color: '#fff', fontSize: '13px', fontWeight: 600 }}>
+                                  {t.name}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: '11px',
+                                    color: '#8baeff',
+                                    fontFamily: 'monospace'
+                                  }}
+                                >
+                                  ID: {t.id.slice(0, 8)}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#777',
+                                  fontFamily: 'monospace',
+                                  marginTop: '2px'
+                                }}
+                              >
+                                {t.cwd}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Agent State Badge */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            {isWaiting && (
+                              <span
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '11px',
+                                  color: '#ffb74d',
+                                  backgroundColor: 'rgba(255, 183, 77, 0.15)',
+                                  border: '1px solid rgba(255, 183, 77, 0.35)',
+                                  padding: '2px 8px',
+                                  borderRadius: '4px',
+                                  fontWeight: 600
+                                }}
+                              >
+                                <AlertCircle size={11} /> Waiting for Enter
+                              </span>
+                            )}
+                            {isWorking && (
+                              <span
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '11px',
+                                  color: '#81c784',
+                                  backgroundColor: 'rgba(129, 199, 132, 0.15)',
+                                  border: '1px solid rgba(129, 199, 132, 0.3)',
+                                  padding: '2px 8px',
+                                  borderRadius: '4px',
+                                  fontWeight: 600
+                                }}
+                              >
+                                ● Running
+                              </span>
+                            )}
+                            {isDone && (
+                              <span
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '11px',
+                                  color: '#8baeff',
+                                  backgroundColor: 'rgba(117, 157, 255, 0.12)',
+                                  border: '1px solid rgba(117, 157, 255, 0.25)',
+                                  padding: '2px 8px',
+                                  borderRadius: '4px',
+                                  fontWeight: 500
+                                }}
+                              >
+                                <Check size={11} /> Completed
+                              </span>
+                            )}
+                            {!isWaiting && !isWorking && !isDone && (
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  color: '#888',
+                                  backgroundColor: 'rgba(255, 255, 255, 0.04)',
+                                  padding: '2px 8px',
+                                  borderRadius: '4px'
+                                }}
+                              >
+                                Idle
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Waiting prompt snippet if detected */}
+                        {isWaiting && (t.agentState?.promptQuestion || t.agentState?.reason) && (
+                          <div
+                            style={{
+                              backgroundColor: 'rgba(0, 0, 0, 0.3)',
+                              padding: '6px 10px',
+                              borderRadius: '6px',
+                              border: '1px solid rgba(255, 183, 77, 0.2)',
+                              fontSize: '11px',
+                              color: '#ffb74d',
+                              fontFamily: 'monospace'
+                            }}
+                          >
+                            ⚠️ {t.agentState.promptQuestion || t.agentState.reason}
+                          </div>
+                        )}
+
+                        {/* Automation Toggles & Actions */}
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            borderTop: '1px solid rgba(255, 255, 255, 0.04)',
+                            paddingTop: '8px'
+                          }}
+                        >
+                          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            {/* Auto-Enter Toggle */}
+                            <button
+                              onClick={() =>
+                                dispatch({ type: 'TOGGLE_TERMINAL_AUTO_ENTER', id: t.id })
+                              }
+                              title="Automatically press Enter when prompts or file access confirmations appear"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                padding: '4px 10px',
+                                borderRadius: '5px',
+                                fontSize: '11px',
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                                backgroundColor: t.autoEnter
+                                  ? 'rgba(129, 199, 132, 0.2)'
+                                  : 'rgba(255, 255, 255, 0.04)',
+                                border: t.autoEnter
+                                  ? '1px solid rgba(129, 199, 132, 0.4)'
+                                  : '1px solid rgba(255, 255, 255, 0.1)',
+                                color: t.autoEnter ? '#81c784' : '#888'
+                              }}
+                            >
+                              <Zap size={11} fill={t.autoEnter ? '#81c784' : 'none'} />
+                              <span>Auto-Enter: {t.autoEnter ? 'ON' : 'OFF'}</span>
+                            </button>
+
+                            {/* Auto-Approve Toggle */}
+                            <button
+                              onClick={() =>
+                                dispatch({ type: 'TOGGLE_TERMINAL_AUTO_APPROVE', id: t.id })
+                              }
+                              title="Automatically approve tool executions (sends 'y')"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                padding: '4px 10px',
+                                borderRadius: '5px',
+                                fontSize: '11px',
+                                fontWeight: 500,
+                                cursor: 'pointer',
+                                backgroundColor: t.autoApprove
+                                  ? 'rgba(117, 157, 255, 0.2)'
+                                  : 'rgba(255, 255, 255, 0.04)',
+                                border: t.autoApprove
+                                  ? '1px solid rgba(117, 157, 255, 0.4)'
+                                  : '1px solid rgba(255, 255, 255, 0.1)',
+                                color: t.autoApprove ? '#8baeff' : '#888'
+                              }}
+                            >
+                              <CheckCircle2 size={11} />
+                              <span>Auto-Approve: {t.autoApprove ? 'ON' : 'OFF'}</span>
+                            </button>
+
+                            {/* Prevent Sleep Toggle */}
+                            <button
+                              onClick={() =>
+                                dispatch({ type: 'TOGGLE_TERMINAL_PREVENT_SLEEP', id: t.id })
+                              }
+                              title="Keep Mac awake during active tasks in this session"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                padding: '4px 10px',
+                                borderRadius: '5px',
+                                fontSize: '11px',
+                                fontWeight: 500,
+                                cursor: 'pointer',
+                                backgroundColor: t.preventSleep
+                                  ? 'rgba(255, 213, 79, 0.15)'
+                                  : 'rgba(255, 255, 255, 0.04)',
+                                border: t.preventSleep
+                                  ? '1px solid rgba(255, 213, 79, 0.35)'
+                                  : '1px solid rgba(255, 255, 255, 0.1)',
+                                color: t.preventSleep ? '#ffd54f' : '#888'
+                              }}
+                            >
+                              <span>Prevent Sleep: {t.preventSleep ? 'ON' : 'OFF'}</span>
+                            </button>
+                          </div>
+
+                          {/* Quick Keystroke Action */}
+                          <button
+                            onClick={() => handleSendEnterToSession(t.id)}
+                            title="Send Enter keystroke immediately to this session"
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '4px 12px',
+                              borderRadius: '5px',
+                              backgroundColor: isWaiting
+                                ? 'rgba(255, 183, 77, 0.25)'
+                                : 'rgba(255, 255, 255, 0.06)',
+                              border: isWaiting
+                                ? '1px solid rgba(255, 183, 77, 0.45)'
+                                : '1px solid rgba(255, 255, 255, 0.12)',
+                              color: isWaiting ? '#ffb74d' : '#ccc',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <CornerDownLeft size={11} />
+                            <span>↵ Send Enter</span>
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

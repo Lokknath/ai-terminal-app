@@ -70,7 +70,10 @@ export default function AgentSidebar({
   const [perTerminalInputs, setPerTerminalInputs] = useState<Record<string, string>>({})
   const [swarmHistory, setSwarmHistory] = useState<string[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem('nexus-swarm-history') || '[]')
+      const parsed = JSON.parse(localStorage.getItem('nexus-swarm-history') || '[]')
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string')
+        : []
     } catch {
       return []
     }
@@ -215,6 +218,22 @@ export default function AgentSidebar({
       }
     })
     setBroadcastFeedback(`Approved ${terminalId} (y)`)
+    setTimeout(() => setBroadcastFeedback(null), 2000)
+  }
+
+  const handleEnterTerminal = (terminalId: string): void => {
+    window.electron.ipcRenderer.send('pty-write', terminalId, '\r')
+    dispatch({
+      type: 'UPDATE_TERMINAL_AGENT_STATE',
+      id: terminalId,
+      agentState: {
+        status: 'working',
+        promptQuestion: undefined,
+        reason: 'Enter sent by user (swarm card)',
+        lastActiveAt: Date.now()
+      }
+    })
+    setBroadcastFeedback(`Sent Enter to ${terminalId}`)
     setTimeout(() => setBroadcastFeedback(null), 2000)
   }
 
@@ -1026,6 +1045,29 @@ export default function AgentSidebar({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation()
+                                  handleEnterTerminal(session.id)
+                                }}
+                                title="Send Enter (↵) to confirm prompt"
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  padding: '3px 8px',
+                                  borderRadius: '4px',
+                                  backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                                  border: '1px solid rgba(56, 189, 248, 0.5)',
+                                  color: '#38bdf8',
+                                  fontSize: '11px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                ↵ Enter
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
                                   handleDenyTerminal(session.id)
                                 }}
                                 title="Send 'n' to reject prompt"
@@ -1432,7 +1474,7 @@ export default function AgentSidebar({
             ) : (
               state.aiAccounts.map((account) => {
                 const status = authStatus[account.id] || 'none'
-                const command = getProviderCliCommand(account.providerId)
+                const command = getProviderCliCommand(account.providerId, account)
                 return (
                   <div key={account.id} className="account-row">
                     <div className="account-avatar" aria-hidden="true">

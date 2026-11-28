@@ -13,10 +13,11 @@ export interface OAuthCallbackPayload {
 }
 
 let server: http.Server | null = null
-let activePort = 19842
+let activePort: number | null = 19842
 let onCallbackListener: ((payload: OAuthCallbackPayload) => void) | null = null
 
 export function getOAuthLoopbackUrl(providerId = 'gemini', accountId?: string): string {
+  if (!activePort) return ''
   const accountQuery = accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''
   return `http://127.0.0.1:${activePort}/oauth/callback?provider=${encodeURIComponent(providerId)}${accountQuery}`
 }
@@ -27,7 +28,7 @@ export function setOAuthCallbackListener(listener: (payload: OAuthCallbackPayloa
 
 export function startOAuthServer(mainWindowGetter: () => BrowserWindow | null): Promise<number> {
   return new Promise((resolve) => {
-    if (server) {
+    if (server && activePort) {
       resolve(activePort)
       return
     }
@@ -184,11 +185,13 @@ export function startOAuthServer(mainWindowGetter: () => BrowserWindow | null): 
             tryPort(port + 1)
           } else {
             console.error('[OAuth Server] No free port found in range 19842-19855')
-            resolve(activePort)
+            activePort = null
+            resolve(0)
           }
         } else {
           console.error('[OAuth Server] Error starting loopback server:', err)
-          resolve(activePort)
+          activePort = null
+          resolve(0)
         }
       })
 
@@ -206,7 +209,9 @@ export function startOAuthServer(mainWindowGetter: () => BrowserWindow | null): 
 
 export function stopOAuthServer(): void {
   if (server) {
+    server.closeAllConnections?.()
     server.close()
     server = null
+    activePort = null
   }
 }

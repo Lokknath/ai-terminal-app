@@ -1,10 +1,11 @@
-/* ── Inter UI Font ─────────────────────────────────────── */
-@import url('https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,500;14..32,600;14..32,700&display=swap');
+/* ── Premium Developer Typography: Inter & JetBrains Mono ── */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
-/* ── Type Scale Tokens ─────────────────────────────────── */
+/* ── Type Scale & System Tokens ────────────────────────── */
 :root {
-  --font-ui: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', 'SF Mono', Menlo, Monaco, 'Cascadia Code', ui-monospace, monospace;
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "Segoe UI", Roboto, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", "Cascadia Code", Menlo, Monaco, Consolas, monospace;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
 
   /* Size scale */
   --text-2xs: 10px;
@@ -82,7 +83,8 @@ body {
   line-height: var(--leading-base);
   font-family: var(--font-ui);
   font-size: var(--text-base);
-  font-feature-settings: 'cv01', 'cv02', 'ss01';
+  font-feature-settings: 'cv01', 'cv02', 'cv03', 'cv04', 'cv11', 'ss01', 'case';
+  letter-spacing: -0.012em;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -92,7 +94,10 @@ code,
 pre,
 kbd,
 samp,
-.font-mono {
+.font-mono,
+.xterm {
   font-family: var(--font-mono);
+  font-feature-settings: 'calt' 1, 'zero' 1;
+  letter-spacing: -0.002em;
 }
 

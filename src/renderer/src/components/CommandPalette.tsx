@@ -31,7 +31,9 @@ import {
   RotateCcw,
   FileCode,
   Server,
-  Zap
+  Zap,
+  CornerDownLeft,
+  ClipboardList
 } from 'lucide-react'
 import { AIAccount, getAccountEnv, getProviderCliCommand } from '../types'
 import { LayoutPresetType } from './HeaderBar'
@@ -54,7 +56,7 @@ interface CommandPaletteProps {
     accountId?: string,
     customEnv?: Record<string, string>
   ) => void
-  onNewWebChat: (url: string, title: string, partition?: string) => void
+  onNewWebChat: (url: string, title: string, partition?: string, accountId?: string) => void
   onLaunchCLI: (
     command: string,
     name: string,
@@ -78,16 +80,23 @@ export default function CommandPalette({
   const [categoryFilter, setCategoryFilter] = useState<
     'all' | 'terminal' | 'cli' | 'web' | 'layout' | 'workspace' | 'swarm'
   >('all')
+  const [broadcastMode, setBroadcastMode] = useState(false)
+  const [broadcastInput, setBroadcastInput] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
+  const broadcastInputRef = useRef<HTMLInputElement>(null)
   const dialogRef = useRef<HTMLDivElement>(null)
   useDialogFocus(dialogRef, () => dispatch({ type: 'SET_SHOW_PALETTE', show: false }))
 
   const byoaProviders = getProvidersByTier('byoa')
 
   useEffect(() => {
-    inputRef.current?.focus()
+    if (broadcastMode) {
+      broadcastInputRef.current?.focus()
+    } else {
+      inputRef.current?.focus()
+    }
     return undefined
-  }, [dispatch])
+  }, [dispatch, broadcastMode])
 
   const close = (): void => dispatch({ type: 'SET_SHOW_PALETTE', show: false })
 
@@ -100,12 +109,13 @@ export default function CommandPalette({
     sublabel: string,
     onClick: () => void,
     accent?: string,
-    disabled = false
+    disabled = false,
+    itemKey?: string
   ): JSX.Element | null => {
     if (!filterMatch(label) && !filterMatch(sublabel)) return null
     return (
       <button
-        key={label}
+        key={itemKey || label}
         disabled={disabled}
         onClick={onClick}
         style={{
@@ -188,13 +198,15 @@ export default function CommandPalette({
         left: 0,
         right: 0,
         bottom: 0,
-        backgroundColor: 'rgba(0,0,0,0.65)',
-        backdropFilter: 'blur(8px)',
+        backgroundColor: 'rgba(5, 7, 12, 0.75)',
+        backdropFilter: 'blur(16px)',
+        WebkitBackdropFilter: 'blur(16px)',
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'flex-start',
-        paddingTop: '14vh',
-        zIndex: 9999
+        paddingTop: '12vh',
+        zIndex: 9999,
+        animation: 'nexusFadeIn 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) close()
@@ -206,15 +218,16 @@ export default function CommandPalette({
         aria-modal="true"
         aria-label="Command palette"
         style={{
-          width: '540px',
-          maxHeight: '62vh',
-          backgroundColor: '#18181c',
-          borderRadius: '16px',
-          border: '1px solid rgba(255,255,255,0.1)',
-          boxShadow: '0 25px 70px rgba(0,0,0,0.7)',
+          width: '600px',
+          maxHeight: '66vh',
+          backgroundColor: '#0f121a',
+          borderRadius: '14px',
+          border: '1px solid rgba(139, 174, 255, 0.3)',
+          boxShadow: '0 24px 60px rgba(0, 0, 0, 0.8), 0 0 25px rgba(139, 174, 255, 0.12)',
           overflow: 'hidden',
           display: 'flex',
-          flexDirection: 'column'
+          flexDirection: 'column',
+          animation: 'nexusModalSpringIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
         }}
       >
         {/* Search Header */}
@@ -298,6 +311,100 @@ export default function CommandPalette({
         </div>
 
         {/* Content */}
+        {broadcastMode ? (
+          <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ color: '#06b6d4', fontWeight: 600, fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Radio size={15} /> Broadcast Command to {state.terminals.length} Active Terminal(s)
+              </span>
+              <button
+                type="button"
+                onClick={() => setBroadcastMode(false)}
+                style={{
+                  background: 'rgba(255,255,255,0.06)',
+                  border: '1px solid rgba(255,255,255,0.12)',
+                  color: '#aaa',
+                  borderRadius: '6px',
+                  padding: '3px 9px',
+                  fontSize: '11px',
+                  cursor: 'pointer'
+                }}
+              >
+                Back
+              </button>
+            </div>
+            <input
+              ref={broadcastInputRef}
+              value={broadcastInput}
+              onChange={(e) => setBroadcastInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && broadcastInput.trim()) {
+                  e.preventDefault()
+                  window.api.broadcastTerminalInput(`${broadcastInput.trim()}\r`)
+                  setBroadcastInput('')
+                  setBroadcastMode(false)
+                  close()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setBroadcastMode(false)
+                }
+              }}
+              placeholder="Enter shell command to send to every terminal (Press Enter to send)..."
+              style={{
+                width: '100%',
+                padding: '10px 12px',
+                backgroundColor: 'rgba(0,0,0,0.45)',
+                border: '1px solid rgba(6, 182, 212, 0.45)',
+                borderRadius: '8px',
+                color: '#fff',
+                fontSize: '13px',
+                fontFamily: 'ui-monospace, monospace',
+                outline: 'none'
+              }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => setBroadcastMode(false)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  border: '1px solid rgba(255,255,255,0.12)',
+                  background: 'transparent',
+                  color: '#ccc',
+                  fontSize: '12px',
+                  cursor: 'pointer'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!broadcastInput.trim()}
+                onClick={() => {
+                  if (!broadcastInput.trim()) return
+                  window.api.broadcastTerminalInput(`${broadcastInput.trim()}\r`)
+                  setBroadcastInput('')
+                  setBroadcastMode(false)
+                  close()
+                }}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  backgroundColor: broadcastInput.trim() ? '#0891b2' : 'rgba(255,255,255,0.08)',
+                  color: broadcastInput.trim() ? '#fff' : '#666',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: broadcastInput.trim() ? 'pointer' : 'not-allowed'
+                }}
+              >
+                Send to Swarm
+              </button>
+            </div>
+          </div>
+        ) : (
         <div style={{ flex: 1, overflowY: 'auto', padding: '8px' }}>
           {/* Workspaces & Navigation Section */}
           {(categoryFilter === 'all' || categoryFilter === 'workspace') &&
@@ -422,6 +529,30 @@ export default function CommandPalette({
                 state.terminals.filter((t) => t.agentState?.status === 'waiting').length === 0
               ),
               renderItem(
+                <CornerDownLeft size={16} />,
+                'Send Enter to All Waiting Agents (↵)',
+                `Instantly submit Enter on all ${state.terminals.filter((t) => t.agentState?.status === 'waiting').length} waiting agents`,
+                () => {
+                  const waiting = state.terminals.filter((t) => t.agentState?.status === 'waiting')
+                  waiting.forEach((t) => {
+                    dispatch({
+                      type: 'UPDATE_TERMINAL_AGENT_STATE',
+                      id: t.id,
+                      agentState: {
+                        status: 'working',
+                        promptQuestion: undefined,
+                        reason: 'Enter sent by user (bulk)',
+                        lastActiveAt: Date.now()
+                      }
+                    })
+                    window.electron.ipcRenderer.send('pty-write', t.id, '\r')
+                  })
+                  close()
+                },
+                '#38bdf8',
+                state.terminals.filter((t) => t.agentState?.status === 'waiting').length === 0
+              ),
+              renderItem(
                 <XCircle size={16} />,
                 'Deny All Blocked Agents (n)',
                 `Instantly deny / cancel prompts on all ${state.terminals.filter((t) => t.agentState?.status === 'waiting').length} waiting agents`,
@@ -450,11 +581,7 @@ export default function CommandPalette({
                 'Broadcast Command to Swarm...',
                 'Send a command or input string to all active terminal sessions simultaneously',
                 () => {
-                  const cmd = window.prompt('Enter command to broadcast to all terminals:')
-                  if (cmd !== null && cmd.trim()) {
-                    window.api.broadcastTerminalInput(cmd + '\r')
-                  }
-                  close()
+                  setBroadcastMode(true)
                 },
                 '#06b6d4',
                 state.terminals.length === 0
@@ -470,25 +597,102 @@ export default function CommandPalette({
                 '#f43f5e',
                 state.terminals.length === 0
               ),
+              (() => {
+                const scopedKeepAwakeCount = state.terminals.filter((t) => t.preventSleep).length
+                const effectiveKeepAwake = state.keepAwake || scopedKeepAwakeCount > 0
+                return renderItem(
+                  <Coffee size={16} />,
+                  effectiveKeepAwake
+                    ? 'Disable Keep-Awake (Allow System Sleep)'
+                    : 'Enable Keep-Awake (Run When Away)',
+                  'Prevent system sleep and timer throttling during long-running background tasks',
+                  () => {
+                    if (effectiveKeepAwake) {
+                      dispatch({ type: 'SET_KEEP_AWAKE', enabled: false })
+                      for (const t of state.terminals) {
+                        if (t.preventSleep) {
+                          dispatch({ type: 'TOGGLE_TERMINAL_PREVENT_SLEEP', id: t.id, enabled: false })
+                        }
+                      }
+                    } else {
+                      dispatch({ type: 'SET_KEEP_AWAKE', enabled: true })
+                    }
+                    close()
+                  },
+                  effectiveKeepAwake ? '#10b981' : '#f59e0b'
+                )
+              })(),
               renderItem(
-                <Coffee size={16} />,
-                state.keepAwake
-                  ? 'Disable Keep-Awake (Allow System Sleep)'
-                  : 'Enable Keep-Awake (Run When Away)',
-                'Prevent system sleep and timer throttling during long-running background tasks',
+                <Zap size={16} />,
+                (() => {
+                  const activeTerm =
+                    state.terminals.find((t) => t.id === state.activeSessionId) || state.terminals[0]
+                  return activeTerm?.autoApprove
+                    ? `Disable Auto-Approve for Active Terminal (${activeTerm.name})`
+                    : `Enable Auto-Approve for Active Terminal (${activeTerm ? activeTerm.name : 'None'})`
+                })(),
+                'Automatically approve agent confirmation prompts ([y/N], edits, commands) in background',
                 () => {
-                  const next = !state.keepAwake
-                  window.api
-                    .setKeepAwake(next)
-                    .then((active) => {
-                      dispatch({ type: 'SET_KEEP_AWAKE', enabled: active })
+                  const activeTerm =
+                    state.terminals.find((t) => t.id === state.activeSessionId) || state.terminals[0]
+                  if (activeTerm) {
+                    dispatch({
+                      type: 'TOGGLE_TERMINAL_AUTO_APPROVE',
+                      id: activeTerm.id
                     })
-                    .catch(() => {
-                      dispatch({ type: 'SET_KEEP_AWAKE', enabled: next })
-                    })
+                  }
                   close()
                 },
-                state.keepAwake ? '#10b981' : '#f59e0b'
+                '#10b981',
+                state.terminals.length === 0
+              ),
+              renderItem(
+                <CornerDownLeft size={16} />,
+                (() => {
+                  const activeTerm =
+                    state.terminals.find((t) => t.id === state.activeSessionId) || state.terminals[0]
+                  return activeTerm?.autoEnter
+                    ? `Disable Auto-Enter for Active Terminal (${activeTerm.name})`
+                    : `Enable Auto-Enter for Active Terminal (${activeTerm ? activeTerm.name : 'None'})`
+                })(),
+                'Automatically submit Enter for agent prompts, user-interactions, and file access in background',
+                () => {
+                  const activeTerm =
+                    state.terminals.find((t) => t.id === state.activeSessionId) || state.terminals[0]
+                  if (activeTerm) {
+                    dispatch({
+                      type: 'TOGGLE_TERMINAL_AUTO_ENTER',
+                      id: activeTerm.id
+                    })
+                  }
+                  close()
+                },
+                '#38bdf8',
+                state.terminals.length === 0
+              ),
+              renderItem(
+                <Coffee size={16} />,
+                (() => {
+                  const activeTerm =
+                    state.terminals.find((t) => t.id === state.activeSessionId) || state.terminals[0]
+                  return activeTerm?.preventSleep
+                    ? `Disable Run-When-Away for Active Terminal (${activeTerm.name})`
+                    : `Enable Run-When-Away for Active Terminal (${activeTerm ? activeTerm.name : 'None'})`
+                })(),
+                'Prevent system sleep while this specific terminal is running a task, auto-releasing when done',
+                () => {
+                  const activeTerm =
+                    state.terminals.find((t) => t.id === state.activeSessionId) || state.terminals[0]
+                  if (activeTerm) {
+                    dispatch({
+                      type: 'TOGGLE_TERMINAL_PREVENT_SLEEP',
+                      id: activeTerm.id
+                    })
+                  }
+                  close()
+                },
+                '#f59e0b',
+                state.terminals.length === 0
               )
             ])}
 
@@ -574,10 +778,12 @@ export default function CommandPalette({
                     const screenCount =
                       state.terminals.filter((t) => t.name.startsWith(acc.name)).length + 1
                     const title = screenCount > 1 ? `${acc.name} (Screen ${screenCount})` : acc.name
-                    onNewWebChat(acc.url, title, acc.partition)
+                    onNewWebChat(acc.url, title, acc.partition, acc.id)
                     close()
                   },
-                  '#ff8a65'
+                  '#ff8a65',
+                  false,
+                  `web-${acc.id}`
                 )
               })
             )}
@@ -619,7 +825,9 @@ export default function CommandPalette({
                     )
                     close()
                   },
-                  '#81c784'
+                  '#81c784',
+                  false,
+                  `shell-${acc.id}`
                 )
                 if (!cmd || !cliName) return [shellItem]
                 return [
@@ -639,7 +847,9 @@ export default function CommandPalette({
                       )
                       close()
                     },
-                    '#8baeff'
+                    '#8baeff',
+                    false,
+                    `agent-${acc.id}`
                   )
                 ]
               })
@@ -698,6 +908,16 @@ export default function CommandPalette({
                     new CustomEvent('nexus-zoom-terminal', { detail: { action: 'reset' } })
                   )
                   close()
+                },
+                '#8baeff'
+              ),
+              renderItem(
+                <ClipboardList size={16} />,
+                'Clipboard History (⌘⇧V)',
+                'Inspect and paste recent code snippets, URLs, and commands',
+                () => {
+                  close()
+                  window.dispatchEvent(new CustomEvent('nexus-open-clipboard-history'))
                 },
                 '#8baeff'
               )
@@ -848,6 +1068,7 @@ export default function CommandPalette({
               )
             ])}
         </div>
+        )}
       </div>
     </div>
   )

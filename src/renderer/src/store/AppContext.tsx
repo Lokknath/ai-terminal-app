@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useReducer, useContext, ReactNode, Dispatch } from 'react'
+import { createContext, useReducer, useContext, useEffect, ReactNode, Dispatch } from 'react'
 import { AIAccount } from '../types'
 
 // ─── Types ───────────────────────────────────────────
@@ -42,6 +42,9 @@ export interface TerminalSession {
   accountId?: string
   env?: Record<string, string>
   agentState?: TerminalAgentState
+  autoApprove?: boolean
+  autoEnter?: boolean
+  preventSleep?: boolean
 }
 
 export interface FolderExplorerState {
@@ -107,12 +110,28 @@ export type AppAction =
       id: string
       accountId?: string
       providerId?: string
+      command?: string
       env?: Record<string, string>
     }
   | {
       type: 'RENAME_TERMINAL'
       id: string
       name: string
+    }
+  | {
+      type: 'TOGGLE_TERMINAL_AUTO_APPROVE'
+      id: string
+      enabled?: boolean
+    }
+  | {
+      type: 'TOGGLE_TERMINAL_AUTO_ENTER'
+      id: string
+      enabled?: boolean
+    }
+  | {
+      type: 'TOGGLE_TERMINAL_PREVENT_SLEEP'
+      id: string
+      enabled?: boolean
     }
   | { type: 'SET_KEEP_AWAKE'; enabled: boolean }
 
@@ -215,6 +234,7 @@ function appReducer(state: AppState, action: AppAction): AppState {
                 ...t,
                 accountId: action.accountId,
                 providerId: action.providerId || t.providerId,
+                ...('command' in action ? { command: action.command } : {}),
                 env: action.env
               }
             : t
@@ -227,10 +247,55 @@ function appReducer(state: AppState, action: AppAction): AppState {
           t.id === action.id ? { ...t, name: action.name } : t
         )
       }
+    case 'TOGGLE_TERMINAL_AUTO_APPROVE':
+      return {
+        ...state,
+        terminals: state.terminals.map((t) =>
+          t.id === action.id
+            ? { ...t, autoApprove: action.enabled !== undefined ? action.enabled : !t.autoApprove }
+            : t
+        )
+      }
+    case 'TOGGLE_TERMINAL_AUTO_ENTER':
+      return {
+        ...state,
+        terminals: state.terminals.map((t) =>
+          t.id === action.id
+            ? { ...t, autoEnter: action.enabled !== undefined ? action.enabled : !t.autoEnter }
+            : t
+        )
+      }
+    case 'TOGGLE_TERMINAL_PREVENT_SLEEP':
+      return {
+        ...state,
+        terminals: state.terminals.map((t) =>
+          t.id === action.id
+            ? { ...t, preventSleep: action.enabled !== undefined ? action.enabled : !t.preventSleep }
+            : t
+        )
+      }
     case 'SET_KEEP_AWAKE':
+      try {
+        localStorage.setItem('nexus-keep-awake-v1', action.enabled ? 'true' : 'false')
+      } catch {
+        // ignore storage errors
+      }
+      try {
+        void window.api?.updateUserAppData?.({ keepAwake: action.enabled }).catch(() => {})
+      } catch {
+        // ignore IPC errors in non-Electron test environments
+      }
       return { ...state, keepAwake: action.enabled }
     default:
       return state
+  }
+}
+
+function readInitialKeepAwake(): boolean {
+  try {
+    return localStorage.getItem('nexus-keep-awake-v1') === 'true'
+  } catch {
+    return false
   }
 }
 
@@ -255,7 +320,7 @@ const initialState: AppState = {
     title: '',
     onSelect: null
   },
-  keepAwake: false
+  keepAwake: readInitialKeepAwake()
 }
 
 // ─── Context ─────────────────────────────────────────
@@ -263,6 +328,32 @@ const AppContext = createContext<{ state: AppState; dispatch: Dispatch<AppAction
 
 export function AppProvider({ children }: { children: ReactNode }): JSX.Element {
   const [state, dispatch] = useReducer(appReducer, initialState)
+
+  useEffect(() => {
+    let active = true
+    const hasLocalPreference = (() => {
+      try {
+        return localStorage.getItem('nexus-keep-awake-v1') !== null
+      } catch {
+        return false
+      }
+    })()
+
+    window.api
+      ?.getUserAppData?.()
+      .then((data) => {
+        if (!active || !data) return
+        if (!hasLocalPreference && typeof data.keepAwake === 'boolean') {
+          dispatch({ type: 'SET_KEEP_AWAKE', enabled: data.keepAwake })
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      active = false
+    }
+  }, [])
+
   return <AppContext.Provider value={{ state, dispatch }}>{children}</AppContext.Provider>
 }
 

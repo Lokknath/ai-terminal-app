@@ -65,17 +65,16 @@ function relativeTime(timestamp: number, now: number): string {
   return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(timestamp)
 }
 
-function istTime(timestamp: number, dateOnly = false): string {
-  return `${new Intl.DateTimeFormat('en-IN', {
-    timeZone: 'Asia/Kolkata',
+function formatLocalDateTime(timestamp: number, dateOnly = false): string {
+  return new Intl.DateTimeFormat(undefined, {
     dateStyle: 'medium',
-    ...(dateOnly ? {} : { timeStyle: 'short' as const })
-  }).format(timestamp)}${dateOnly ? '' : ' IST'}`
+    ...(dateOnly ? {} : { timeStyle: 'short' as const, timeZoneName: 'short' as const })
+  }).format(timestamp)
 }
 
 function resetLabel(timestamp: number | undefined, now: number): string {
   if (!timestamp) return 'Reset time not reported'
-  const absolute = istTime(timestamp)
+  const absolute = formatLocalDateTime(timestamp)
   if (timestamp <= now) return `Was due ${absolute} · refresh`
   const days = Math.floor((timestamp - now) / 86_400_000)
   return `Resets ${days >= 2 ? `in ${days}d` : relativeTime(timestamp, now)} · ${absolute}`
@@ -292,7 +291,7 @@ export default function UsagePanel({ onOpenAccount }: UsagePanelProps): JSX.Elem
         <div className="usage-overview-item is-next-reset">
           <span>Next reported reset</span>
           <strong>{nextResetAt ? relativeTime(nextResetAt, now) : '—'}</strong>
-          <small>{nextResetAt ? istTime(nextResetAt) : 'Waiting for a reset time'}</small>
+          <small>{nextResetAt ? formatLocalDateTime(nextResetAt) : 'Waiting for a reset time'}</small>
         </div>
       </div>
 
@@ -489,7 +488,7 @@ export default function UsagePanel({ onOpenAccount }: UsagePanelProps): JSX.Elem
                   )}
                   <small>
                     {resets?.expiresAt
-                      ? `Full reset expires ${istTime(resets.expiresAt, reading?.source === 'claude-web')}`
+                      ? `Full reset expires ${formatLocalDateTime(resets.expiresAt, reading?.source === 'claude-web')}`
                       : 'Expiry not reported'}
                   </small>
                 </div>

@@ -3,10 +3,12 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 import fs from 'fs'
 import path from 'path'
+import crypto from 'crypto'
 import { readCodexUsage } from './usage-limits'
 import { readClaudeUsage } from './claude-usage'
 import { getSystemPath } from './agent-registry'
 import { getOAuthLoopbackUrl, setOAuthCallbackListener } from './oauth-server'
+import { backupCorruptFile, writeAtomicJson } from './user-data-store'
 
 const execFilePromise = promisify(execFile)
 
@@ -37,18 +39,29 @@ export interface AccountUsage {
   observedAt?: number
 }
 
+export type UserRole = 'admin' | 'developer' | 'analyst' | 'agent' | 'viewer'
+export type UserStatus = 'active' | 'inactive' | 'pending_auth'
+
 export interface AIAccount {
   id: string
   providerId: 'claude' | 'chatgpt' | 'gemini' | 'custom'
   name: string
+  displayName?: string
+  email?: string
+  role?: UserRole
+  subscriptionTier?: string
+  status?: UserStatus
   url: string
   partition: string
   cliConfigDir?: string
+  profileDir?: string
   googleEmail?: string
   isDefault?: boolean
   usage?: AccountUsage
   envVars?: Record<string, string>
+  notes?: string
   createdAt: number
+  lastActiveAt?: number
 }
 
 export interface CLIAccountAuth {
@@ -68,6 +81,8 @@ const DEFAULT_ACCOUNTS: AIAccount[] = [
     url: 'https://claude.ai',
     partition: 'persist:account-claude-default',
     isDefault: true,
+    role: 'admin',
+    status: 'active',
     createdAt: Date.now()
   },
   {
@@ -77,6 +92,8 @@ const DEFAULT_ACCOUNTS: AIAccount[] = [
     url: 'https://chatgpt.com',
     partition: 'persist:account-chatgpt-default',
     isDefault: true,
+    role: 'developer',
+    status: 'active',
     createdAt: Date.now()
   },
   {
@@ -86,6 +103,8 @@ const DEFAULT_ACCOUNTS: AIAccount[] = [
     url: 'https://gemini.google.com',
     partition: 'persist:account-gemini-default',
     isDefault: true,
+    role: 'developer',
+    status: 'active',
     createdAt: Date.now()
   },
   {
@@ -94,12 +113,38 @@ const DEFAULT_ACCOUNTS: AIAccount[] = [
     name: 'Brave Browser',
     url: 'https://search.brave.com',
     partition: 'persist:account-brave-default',
+    role: 'viewer',
+    status: 'active',
     createdAt: Date.now()
   }
 ]
 
 function getAccountsFile(): string {
   return path.join(app.getPath('userData'), 'ai-accounts.json')
+}
+
+export function normalizePartition(rawPartition?: string, fallbackName = 'account'): string {
+  let suffix = (rawPartition || '').trim()
+  if (suffix.startsWith('persist:')) {
+    suffix = suffix.slice('persist:'.length)
+  } else if (suffix.startsWith('persist_')) {
+    suffix = suffix.slice('persist_'.length)
+  }
+
+  if (!suffix) {
+    const slug =
+      fallbackName
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'account'
+    suffix = `account-${slug}-${Date.now()}`
+  } else {
+    suffix =
+      suffix
+        .replace(/[^a-zA-Z0-9_-]/g, '-')
+        .replace(/^-+|-+$/g, '') || `account-${Date.now()}`
+  }
+  return `persist:${suffix}`
 }
 
 type StoredAccount = Omit<AIAccount, 'envVars'> & {
@@ -115,6 +160,87 @@ function serializeMutation<T>(operation: () => Promise<T>): Promise<T> {
   return result
 }
 
+function getLocalSecretKey(): Buffer {
+  const keyPath = path.join(app.getPath('userData'), '.nexus-storage.key')
+  if (fs.existsSync(keyPath)) {
+    const hex = fs.readFileSync(keyPath, 'utf-8').trim()
+    if (/^[a-fA-F0-9]{64}$/.test(hex)) return Buffer.from(hex, 'hex')
+    backupCorruptFile(keyPath)
+  }
+  const newKey = crypto.randomBytes(32)
+  fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 })
+  const tempPath = `${keyPath}.tmp.${process.pid}`
+  fs.writeFileSync(tempPath, newKey.toString('hex'), { mode: 0o600 })
+  fs.chmodSync(tempPath, 0o600)
+  fs.renameSync(tempPath, keyPath)
+  return newKey
+}
+
+function encryptWithLocalSecret(text: string): string {
+  const key = getLocalSecretKey()
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  let encrypted = cipher.update(text, 'utf8', 'hex')
+  encrypted += cipher.final('hex')
+  const tag = cipher.getAuthTag().toString('hex')
+  return `fallback:${iv.toString('hex')}:${tag}:${encrypted}`
+}
+
+function decryptWithLocalSecret(payload: string): string | null {
+  try {
+    const parts = payload.slice(9).split(':')
+    if (parts.length !== 3) return null
+    const [ivHex, tagHex, encryptedHex] = parts
+    const key = getLocalSecretKey()
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'))
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'))
+    let decrypted = decipher.update(encryptedHex, 'hex', 'utf8')
+    decrypted += decipher.final('utf8')
+    return decrypted
+  } catch {
+    return null
+  }
+}
+
+async function encryptEnvVars(envVars: Record<string, string>): Promise<string> {
+  const json = JSON.stringify(envVars)
+  try {
+    if (await safeStorage.isAsyncEncryptionAvailable()) {
+      const encrypted = await safeStorage.encryptStringAsync(json)
+      return encrypted.toString('base64')
+    }
+    if (safeStorage.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(json)
+      return encrypted.toString('base64')
+    }
+  } catch (err) {
+    console.warn('[Account Manager] safeStorage encryption fallback activated:', err)
+  }
+  return encryptWithLocalSecret(json)
+}
+
+async function decryptEnvVars(encryptedStr: string): Promise<Record<string, string>> {
+  if (encryptedStr.startsWith('fallback:')) {
+    const decrypted = decryptWithLocalSecret(encryptedStr)
+    return decrypted ? (JSON.parse(decrypted) as Record<string, string>) : {}
+  }
+  try {
+    const buf = Buffer.from(encryptedStr, 'base64')
+    if (await safeStorage.isAsyncEncryptionAvailable()) {
+      const decrypted = await safeStorage.decryptStringAsync(buf)
+      return JSON.parse(decrypted.result) as Record<string, string>
+    }
+    if (safeStorage.isEncryptionAvailable()) {
+      const decrypted = safeStorage.decryptString(buf)
+      return JSON.parse(decrypted) as Record<string, string>
+    }
+  } catch (err) {
+    console.warn('[Account Manager] safeStorage decrypt error, trying local secret fallback:', err)
+  }
+  const fallbackDec = decryptWithLocalSecret(encryptedStr)
+  return fallbackDec ? (JSON.parse(fallbackDec) as Record<string, string>) : {}
+}
+
 export async function readAccounts(): Promise<AIAccount[]> {
   try {
     const file = getAccountsFile()
@@ -123,22 +249,30 @@ export async function readAccounts(): Promise<AIAccount[]> {
       fs.chmodSync(file, 0o600)
       const data = JSON.parse(fs.readFileSync(file, 'utf-8'))
       if (Array.isArray(data)) {
+        let repairedPartitions = false
         const accounts = await Promise.all(
           data.map(async (acc: StoredAccount) => {
             let cliConfigDir = acc.cliConfigDir
             if (cliConfigDir && cliConfigDir.includes('gcloud')) {
               cliConfigDir = cliConfigDir.replace('gcloud', 'gemini')
             }
+            const normalizedPartition = normalizePartition(acc.partition, acc.name || acc.id)
+            if (normalizedPartition !== acc.partition) {
+              repairedPartitions = true
+            }
             let envVars = acc.envVars
             if (acc.envVarsEncrypted) {
-              const encrypted = Buffer.from(acc.envVarsEncrypted, 'base64')
-              const decrypted = await safeStorage.decryptStringAsync(encrypted)
-              envVars = JSON.parse(decrypted.result) as Record<string, string>
+              try {
+                envVars = await decryptEnvVars(acc.envVarsEncrypted)
+              } catch {
+                envVars = {}
+              }
             }
             const { envVarsEncrypted: _encrypted, ...account } = acc
             void _encrypted
             return {
               ...account,
+              partition: normalizedPartition,
               cliConfigDir,
               envVars
             }
@@ -146,12 +280,19 @@ export async function readAccounts(): Promise<AIAccount[]> {
         )
 
         // Ensure each AI provider has at least one account marked default
+        let updatedDefaults = repairedPartitions
         const providers = ['gemini', 'claude', 'chatgpt'] as const
         for (const prov of providers) {
           const provAccounts = accounts.filter((a) => a.providerId === prov)
           if (provAccounts.length > 0 && !provAccounts.some((a) => a.isDefault)) {
             provAccounts[0].isDefault = true
+            updatedDefaults = true
           }
+        }
+        if (updatedDefaults) {
+          void serializeMutation(() => writeAccounts(accounts)).catch((e) =>
+            console.warn('Could not persist updated defaults:', e)
+          )
         }
 
         return accounts
@@ -159,41 +300,27 @@ export async function readAccounts(): Promise<AIAccount[]> {
     }
   } catch (err) {
     console.error('Error reading accounts file:', err)
+    backupCorruptFile(getAccountsFile())
   }
-  // An empty saved list is intentional. Only seed defaults for a new installation.
+  // Seed defaults when no valid saved accounts file exists (fresh install or recovered corruption).
   if (!fs.existsSync(getAccountsFile())) {
-    await writeAccounts(DEFAULT_ACCOUNTS)
+    await serializeMutation(() => writeAccounts(DEFAULT_ACCOUNTS))
     return DEFAULT_ACCOUNTS
   }
-  throw new Error('Could not read saved AI accounts. The file was left unchanged.')
+  return DEFAULT_ACCOUNTS
 }
 
 export async function writeAccounts(accounts: AIAccount[]): Promise<void> {
   const file = getAccountsFile()
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temporaryFile = `${file}.tmp`
   const stored: StoredAccount[] = await Promise.all(
     accounts.map(async (account) => {
       const { envVars, ...metadata } = account
       if (!envVars || Object.keys(envVars).length === 0) return metadata
-      if (
-        !(await safeStorage.isAsyncEncryptionAvailable()) ||
-        (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')
-      ) {
-        throw new Error(
-          'Secure OS storage is unavailable; account environment values were not saved.'
-        )
-      }
-      const encrypted = await safeStorage.encryptStringAsync(JSON.stringify(envVars))
-      return { ...metadata, envVarsEncrypted: encrypted.toString('base64') }
+      const encrypted = await encryptEnvVars(envVars)
+      return { ...metadata, envVarsEncrypted: encrypted }
     })
   )
-  fs.writeFileSync(temporaryFile, JSON.stringify(stored, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600
-  })
-  fs.chmodSync(temporaryFile, 0o600)
-  fs.renameSync(temporaryFile, file)
+  writeAtomicJson(file, stored, 0o600)
 }
 
 export function getAccountCLIConfigDir(account: AIAccount): string {
@@ -312,24 +439,81 @@ export function initAccountManager(): void {
   )
   ipcMain.handle('get-ai-accounts', () => readAccounts())
 
-  ipcMain.handle('save-ai-account', (_event, account: AIAccount) =>
+  ipcMain.handle('save-ai-account', (_event, rawAccount: AIAccount) =>
     serializeMutation(async () => {
-      if (
-        !account ||
-        typeof account.id !== 'string' ||
-        typeof account.name !== 'string' ||
-        !account.name.trim() ||
-        typeof account.partition !== 'string' ||
-        !/^persist:[a-zA-Z0-9_-]+$/.test(account.partition)
-      ) {
-        throw new Error('Account details are incomplete or invalid')
+      if (!rawAccount || typeof rawAccount !== 'object') {
+        throw new Error('Account payload is invalid')
       }
+      const allowedProviders = new Set(['claude', 'chatgpt', 'gemini', 'custom'])
+      if (!allowedProviders.has(rawAccount.providerId)) {
+        throw new Error('Unsupported AI provider')
+      }
+      const name = (rawAccount.name || '').trim()
+      if (!name) {
+        throw new Error('Account name is required')
+      }
+      const rawId = (rawAccount.id || '').trim() || `acc-${Date.now()}`
+      const id = rawId.replace(/[^a-zA-Z0-9_-]/g, '-') || `acc-${Date.now()}`
+      const partition = normalizePartition(rawAccount.partition, name)
+
+      let validatedUrl = typeof rawAccount.url === 'string' ? rawAccount.url.trim() : ''
       try {
-        const url = new URL(account.url)
-        if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) throw new Error()
+        const parsed = new URL(validatedUrl)
+        if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) throw new Error()
+        validatedUrl = parsed.toString()
       } catch {
-        throw new Error('Account website must be a valid HTTP or HTTPS address')
+        validatedUrl =
+          rawAccount.providerId === 'claude'
+            ? 'https://claude.ai'
+            : rawAccount.providerId === 'chatgpt'
+              ? 'https://chatgpt.com'
+              : rawAccount.providerId === 'gemini'
+                ? 'https://gemini.google.com'
+                : 'https://search.brave.com'
       }
+
+      const sanitizedEnvVars: Record<string, string> = {}
+      if (rawAccount.envVars && typeof rawAccount.envVars === 'object' && !Array.isArray(rawAccount.envVars)) {
+        for (const [k, v] of Object.entries(rawAccount.envVars)) {
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === 'string') {
+            sanitizedEnvVars[k] = v
+          }
+        }
+      }
+
+      const account: AIAccount = {
+        id,
+        providerId: rawAccount.providerId,
+        name,
+        displayName: typeof rawAccount.displayName === 'string' ? rawAccount.displayName.trim() || undefined : undefined,
+        email: typeof rawAccount.email === 'string' ? rawAccount.email.trim() || undefined : undefined,
+        role: rawAccount.role || 'developer',
+        subscriptionTier:
+          typeof rawAccount.subscriptionTier === 'string'
+            ? rawAccount.subscriptionTier.trim() || undefined
+            : undefined,
+        status: rawAccount.status || 'active',
+        url: validatedUrl,
+        partition,
+        cliConfigDir:
+          typeof rawAccount.cliConfigDir === 'string'
+            ? rawAccount.cliConfigDir.trim() || undefined
+            : undefined,
+        googleEmail:
+          (typeof rawAccount.googleEmail === 'string' ? rawAccount.googleEmail.trim() : '') ||
+          (typeof rawAccount.email === 'string' ? rawAccount.email.trim() : '') ||
+          undefined,
+        isDefault: Boolean(rawAccount.isDefault),
+        usage: rawAccount.usage,
+        envVars: Object.keys(sanitizedEnvVars).length > 0 ? sanitizedEnvVars : undefined,
+        notes: typeof rawAccount.notes === 'string' ? rawAccount.notes.trim() || undefined : undefined,
+        createdAt:
+          typeof rawAccount.createdAt === 'number' && Number.isFinite(rawAccount.createdAt)
+            ? rawAccount.createdAt
+            : Date.now(),
+        lastActiveAt: Date.now()
+      }
+
       const accounts = await readAccounts()
       const index = accounts.findIndex((a) => a.id === account.id)
 
@@ -340,6 +524,13 @@ export function initAccountManager(): void {
             a.isDefault = false
           }
         })
+      } else {
+        const others = accounts.filter(
+          (a) => a.providerId === account.providerId && a.id !== account.id
+        )
+        if (others.length === 0) {
+          account.isDefault = true
+        }
       }
 
       if (index >= 0) {
@@ -354,7 +545,10 @@ export function initAccountManager(): void {
 
   ipcMain.handle('delete-ai-account', (_event, id: string) =>
     serializeMutation(async () => {
-      const accounts = (await readAccounts()).filter((a) => a.id !== id)
+      if (typeof id !== 'string' || !id.trim()) return false
+      const current = await readAccounts()
+      const deleted = current.find((a) => a.id === id)
+      const accounts = current.filter((a) => a.id !== id)
       // Ensure each provider retains a default account
       const providers = ['gemini', 'claude', 'chatgpt'] as const
       for (const prov of providers) {
@@ -364,9 +558,173 @@ export function initAccountManager(): void {
         }
       }
       await writeAccounts(accounts)
+
+      if (deleted) {
+        const partitionStillUsed = accounts.some((a) => a.partition === deleted.partition)
+        if (!partitionStillUsed && /^persist:[a-zA-Z0-9_-]+$/.test(deleted.partition)) {
+          try {
+            await session.fromPartition(deleted.partition).clearStorageData()
+          } catch {
+            /* ignore session cleanup failure */
+          }
+        }
+        const safeId = deleted.id.replace(/[^a-zA-Z0-9_-]/g, '')
+        if (safeId) {
+          const accountDataDir = path.join(app.getPath('userData'), 'accounts', safeId)
+          try {
+            if (fs.existsSync(accountDataDir)) {
+              fs.rmSync(accountDataDir, { recursive: true, force: true })
+            }
+          } catch {
+            /* ignore handoff cleanup failure */
+          }
+        }
+      }
       return true
     })
   )
+
+  ipcMain.handle('export-accounts', async () => {
+    const accounts = await readAccounts()
+    const safeAccounts = accounts.map((acc) => ({
+      ...acc,
+      envVars: acc.envVars
+        ? Object.fromEntries(Object.keys(acc.envVars).map((k) => [k, '••••••••']))
+        : undefined
+    }))
+    return JSON.stringify(
+      { version: '1.0', exportedAt: Date.now(), accounts: safeAccounts },
+      null,
+      2
+    )
+  })
+
+  ipcMain.handle('import-accounts', async (_event, jsonData: string) => {
+    return serializeMutation(async () => {
+      try {
+        if (typeof jsonData !== 'string' || jsonData.length > 2 * 1024 * 1024) {
+          return { success: false, count: 0, error: 'Import payload is invalid or too large' }
+        }
+        const parsed = JSON.parse(jsonData)
+        const incoming: AIAccount[] = Array.isArray(parsed) ? parsed : parsed?.accounts
+        if (!Array.isArray(incoming) || incoming.length === 0) {
+          return { success: false, count: 0, error: 'No accounts found in import file' }
+        }
+        const existing = await readAccounts()
+        const allowedProviders = new Set(['claude', 'chatgpt', 'gemini', 'custom'])
+        let count = 0
+        for (const item of incoming) {
+          if (!item || typeof item !== 'object') continue
+          if (
+            typeof item.id !== 'string' ||
+            typeof item.name !== 'string' ||
+            !allowedProviders.has(item.providerId)
+          ) {
+            continue
+          }
+          const safeId = item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-')
+          const safeName = item.name.trim()
+          if (!safeId || !safeName) continue
+
+          let validatedUrl = typeof item.url === 'string' ? item.url.trim() : ''
+          try {
+            const parsedUrl = new URL(validatedUrl)
+            if (!['http:', 'https:'].includes(parsedUrl.protocol) || !parsedUrl.hostname) {
+              throw new Error()
+            }
+            validatedUrl = parsedUrl.toString()
+          } catch {
+            validatedUrl =
+              item.providerId === 'claude'
+                ? 'https://claude.ai'
+                : item.providerId === 'chatgpt'
+                  ? 'https://chatgpt.com'
+                  : item.providerId === 'gemini'
+                    ? 'https://gemini.google.com'
+                    : 'https://search.brave.com'
+          }
+
+          const partition = normalizePartition(item.partition, safeName)
+          const idx = existing.findIndex((e) => e.id === safeId)
+          const prevEnv = idx >= 0 ? existing[idx].envVars || {} : {}
+          const mergedEnv: Record<string, string> = { ...prevEnv }
+          if (item.envVars && typeof item.envVars === 'object' && !Array.isArray(item.envVars)) {
+            for (const [k, v] of Object.entries(item.envVars)) {
+              if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || typeof v !== 'string') continue
+              if (v !== '••••••••') {
+                mergedEnv[k] = v
+              }
+            }
+          }
+
+          const normalized: AIAccount = {
+            ...(idx >= 0 ? existing[idx] : {}),
+            id: safeId,
+            providerId: item.providerId,
+            name: safeName,
+            displayName: typeof item.displayName === 'string' ? item.displayName.trim() || undefined : undefined,
+            email: typeof item.email === 'string' ? item.email.trim() || undefined : undefined,
+            role: item.role || (idx >= 0 ? existing[idx].role : 'developer'),
+            subscriptionTier:
+              typeof item.subscriptionTier === 'string'
+                ? item.subscriptionTier.trim() || undefined
+                : undefined,
+            status: item.status || (idx >= 0 ? existing[idx].status : 'active'),
+            url: validatedUrl,
+            partition,
+            cliConfigDir:
+              typeof item.cliConfigDir === 'string'
+                ? item.cliConfigDir.trim() || undefined
+                : idx >= 0
+                  ? existing[idx].cliConfigDir
+                  : undefined,
+            googleEmail:
+              typeof item.googleEmail === 'string'
+                ? item.googleEmail.trim() || undefined
+                : idx >= 0
+                  ? existing[idx].googleEmail
+                  : undefined,
+            isDefault: Boolean(item.isDefault),
+            notes: typeof item.notes === 'string' ? item.notes.trim() || undefined : undefined,
+            createdAt:
+              typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+                ? item.createdAt
+                : Date.now(),
+            lastActiveAt: Date.now(),
+            envVars: Object.keys(mergedEnv).length > 0 ? mergedEnv : undefined
+          }
+
+          if (idx >= 0) {
+            existing[idx] = normalized
+          } else {
+            existing.push(normalized)
+          }
+          count++
+        }
+        // Guarantee single default per provider after import
+        for (const prov of ['gemini', 'claude', 'chatgpt'] as const) {
+          const provAccounts = existing.filter((a) => a.providerId === prov)
+          if (provAccounts.length === 0) continue
+          const defaults = provAccounts.filter((a) => a.isDefault)
+          if (defaults.length === 0) {
+            provAccounts[0].isDefault = true
+          } else if (defaults.length > 1) {
+            defaults.slice(1).forEach((d) => {
+              d.isDefault = false
+            })
+          }
+        }
+        await writeAccounts(existing)
+        return { success: count > 0, count, ...(count === 0 ? { error: 'No valid accounts in import file' } : {}) }
+      } catch (err) {
+        return {
+          success: false,
+          count: 0,
+          error: err instanceof Error ? err.message : 'Invalid JSON file'
+        }
+      }
+    })
+  })
 
   // Detect CLI Google/OAuth auth status & usage asynchronously without blocking UI thread
   ipcMain.handle(
@@ -397,6 +755,20 @@ export function initAccountManager(): void {
           const jsonMatch = `${stdout}\n${stderr}`.match(/\{[\s\S]*\}/)
           if (jsonMatch) {
             const parsed = JSON.parse(jsonMatch[0])
+            if (
+              parsed.email &&
+              (account.email !== parsed.email || !account.subscriptionTier)
+            ) {
+              void serializeMutation(async () => {
+                const accs = await readAccounts()
+                const acc = accs.find((a) => a.id === account.id)
+                if (acc) {
+                  acc.email = parsed.email
+                  if (parsed.subscriptionType) acc.subscriptionTier = parsed.subscriptionType
+                  await writeAccounts(accs)
+                }
+              })
+            }
             return {
               loggedIn: !!parsed.loggedIn,
               email: parsed.email,
@@ -422,6 +794,17 @@ export function initAccountManager(): void {
               const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'))
               if (parsed.oauthAccount?.emailAddress) {
                 const subType = parsed.oauthAccount?.seatTier || 'Pro'
+                if (!account.email || !account.subscriptionTier) {
+                  void serializeMutation(async () => {
+                    const accs = await readAccounts()
+                    const acc = accs.find((a) => a.id === account.id)
+                    if (acc) {
+                      acc.email = acc.email || parsed.oauthAccount.emailAddress
+                      acc.subscriptionTier = acc.subscriptionTier || subType
+                      await writeAccounts(accs)
+                    }
+                  })
+                }
                 return {
                   loggedIn: true,
                   email: parsed.oauthAccount.emailAddress,
@@ -447,6 +830,29 @@ export function initAccountManager(): void {
           /* ignore */
         }
 
+        const readCodexAuthInfo = (): { email?: string; plan?: string } => {
+          const authJsonPath = path.join(cfgDir, 'auth.json')
+          const globalAuthJson = isDefaultDir ? path.join(home, '.codex', 'auth.json') : null
+          for (const p of [authJsonPath, globalAuthJson].filter(Boolean) as string[]) {
+            try {
+              if (fs.existsSync(p)) {
+                const data = JSON.parse(fs.readFileSync(p, 'utf-8'))
+                const token = data.tokens?.id_token || data.tokens?.access_token
+                const payload = parseJwtPayload(token)
+                if (payload) {
+                  const email =
+                    payload.email || payload['https://api.openai.com/profile']?.email || undefined
+                  const plan = payload['https://api.openai.com/auth']?.chatgpt_plan_type || 'Plus'
+                  return { email, plan }
+                }
+              }
+            } catch {
+              /* ignore read error */
+            }
+          }
+          return {}
+        }
+
         try {
           const { stdout, stderr } = await execFilePromise('codex', ['login', 'status'], {
             timeout: 8000,
@@ -456,11 +862,29 @@ export function initAccountManager(): void {
           const status = `${stdout}\n${stderr}`
           if (/\b(?:not )?logged in\b/i.test(status)) {
             const loggedIn = /\blogged in\b/i.test(status) && !/\bnot logged in\b/i.test(status)
+            const jwtInfo = loggedIn ? readCodexAuthInfo() : {}
+            const resolvedEmail = jwtInfo.email || (loggedIn ? 'Codex account' : undefined)
+            const resolvedTier = jwtInfo.plan
+              ? `ChatGPT ${jwtInfo.plan}`
+              : loggedIn
+                ? 'Codex account'
+                : undefined
+            if (loggedIn && jwtInfo.email && (!account.email || !account.subscriptionTier)) {
+              void serializeMutation(async () => {
+                const accs = await readAccounts()
+                const acc = accs.find((a) => a.id === account.id)
+                if (acc) {
+                  acc.email = acc.email || jwtInfo.email
+                  if (resolvedTier) acc.subscriptionTier = acc.subscriptionTier || resolvedTier
+                  await writeAccounts(accs)
+                }
+              })
+            }
             return {
               loggedIn,
-              email: loggedIn ? 'Codex account' : undefined,
+              email: resolvedEmail,
               configDir: cfgDir,
-              subscriptionType: loggedIn ? 'Codex account' : undefined,
+              subscriptionType: resolvedTier,
               authMethod: 'codex-cli'
             }
           }
@@ -469,31 +893,27 @@ export function initAccountManager(): void {
         }
 
         // Fast disk inspection for auth.json (0ms)
-        const authJsonPath = path.join(cfgDir, 'auth.json')
-        const globalAuthJson = isDefaultDir ? path.join(home, '.codex', 'auth.json') : null
-        for (const p of [authJsonPath, globalAuthJson].filter(Boolean) as string[]) {
-          try {
-            if (fs.existsSync(p)) {
-              const data = JSON.parse(fs.readFileSync(p, 'utf-8'))
-              const token = data.tokens?.id_token || data.tokens?.access_token
-              const payload = parseJwtPayload(token)
-              if (payload) {
-                const email =
-                  payload.email ||
-                  payload['https://api.openai.com/profile']?.email ||
-                  'ChatGPT User'
-                const plan = payload['https://api.openai.com/auth']?.chatgpt_plan_type || 'Plus'
-                return {
-                  loggedIn: true,
-                  email,
-                  configDir: cfgDir,
-                  subscriptionType: `ChatGPT ${plan}`,
-                  authMethod: 'profile-detected'
-                }
+        const jwtFallback = readCodexAuthInfo()
+        if (jwtFallback.email || jwtFallback.plan) {
+          const email = jwtFallback.email || 'ChatGPT User'
+          const sub = `ChatGPT ${jwtFallback.plan || 'Plus'}`
+          if (!account.email || !account.subscriptionTier) {
+            void serializeMutation(async () => {
+              const accs = await readAccounts()
+              const acc = accs.find((a) => a.id === account.id)
+              if (acc) {
+                acc.email = acc.email || email
+                acc.subscriptionTier = acc.subscriptionTier || sub
+                await writeAccounts(accs)
               }
-            }
-          } catch {
-            /* ignore read error */
+            })
+          }
+          return {
+            loggedIn: true,
+            email,
+            configDir: cfgDir,
+            subscriptionType: sub,
+            authMethod: 'profile-detected'
           }
         }
 
@@ -552,12 +972,14 @@ export function initAccountManager(): void {
                 detectedEmail || (isPrimary ? 'Gemini (Active Session)' : `${account.name} (Active)`)
 
               // Persist detected email to account store
-              if (detectedEmail && detectedEmail !== account.googleEmail) {
+              if (detectedEmail && (detectedEmail !== account.googleEmail || detectedEmail !== account.email)) {
                 void serializeMutation(async () => {
                   const accs = await readAccounts()
                   const acc = accs.find((a) => a.id === account.id)
                   if (acc) {
                     acc.googleEmail = detectedEmail
+                    acc.email = detectedEmail
+                    if (!acc.subscriptionTier) acc.subscriptionTier = 'Gemini Advanced'
                     await writeAccounts(accs)
                   }
                 })
@@ -576,26 +998,25 @@ export function initAccountManager(): void {
           }
         }
 
-        // 4. Check for Antigravity / Gemini CLI profile on disk in this account's directory
-        const profileSettings = [
-          path.join(cfgDir, '.gemini', 'antigravity-cli', 'settings.json'),
+        // 4. Check for Antigravity / Gemini CLI OAuth token or auth credential files in this account's isolated directory.
+        // Do NOT treat settings.json alone as logged in (pty-manager writes settings.json before login).
+        const profileCredentialFiles = [
+          path.join(cfgDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
           path.join(cfgDir, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'),
-          path.join(cfgDir, 'antigravity-cli', 'settings.json'),
+          path.join(cfgDir, 'antigravity-cli', 'antigravity-oauth-token'),
           path.join(cfgDir, 'antigravity-cli', 'jetski_state.pbtxt'),
-          path.join(cfgDir, 'settings.json'),
           path.join(cfgDir, 'credentials.json'),
           path.join(cfgDir, 'oauth_credentials.json'),
           ...(isDefaultDir
             ? [
-                path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+                path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
                 path.join(home, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'),
-                path.join(home, '.gemini', 'settings.json'),
                 path.join(home, '.gemini', 'credentials.json'),
                 path.join(home, '.gemini', 'oauth_credentials.json')
               ]
             : [])
         ]
-        const hasProfile = profileSettings.some((f) => fs.existsSync(f))
+        const hasProfile = profileCredentialFiles.some((f) => fs.existsSync(f))
 
         if (hasProfile) {
           return {
@@ -688,12 +1109,9 @@ export function initAccountManager(): void {
 
   ipcMain.handle('save-workspace-session', async (_event, data: unknown) => {
     try {
-      if (!data || typeof data !== 'object') return false
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return false
       const file = getWorkspaceSessionFile()
-      const temporaryFile = `${file}.tmp`
-      fs.mkdirSync(path.dirname(file), { recursive: true })
-      fs.writeFileSync(temporaryFile, JSON.stringify(data, null, 2), 'utf-8')
-      fs.renameSync(temporaryFile, file)
+      writeAtomicJson(file, data, 0o600)
       return true
     } catch (err) {
       console.error('[Session Storage] Failed to save workspace session to disk:', err)
@@ -705,17 +1123,26 @@ export function initAccountManager(): void {
     try {
       const file = getWorkspaceSessionFile()
       if (fs.existsSync(file)) {
+        try {
+          fs.chmodSync(file, 0o600)
+        } catch {
+          /* ignore */
+        }
         return JSON.parse(fs.readFileSync(file, 'utf-8'))
       }
       return null
     } catch {
+      backupCorruptFile(getWorkspaceSessionFile())
       return null
     }
   })
 
   // External loopback URL generator
-  ipcMain.handle('get-oauth-loopback-url', (_e, providerId?: string) => {
-    return getOAuthLoopbackUrl(typeof providerId === 'string' ? providerId : 'gemini')
+  ipcMain.handle('get-oauth-loopback-url', (_e, providerId?: string, accountId?: string) => {
+    return getOAuthLoopbackUrl(
+      typeof providerId === 'string' ? providerId : 'gemini',
+      typeof accountId === 'string' ? accountId : undefined
+    )
   })
 
   // Save Google SSO Credentials

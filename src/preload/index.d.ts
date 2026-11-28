@@ -25,10 +25,18 @@ export interface AccountUsage {
   observedAt?: number
 }
 
+export type UserRole = 'admin' | 'developer' | 'analyst' | 'agent' | 'viewer'
+export type UserStatus = 'active' | 'inactive' | 'pending_auth'
+
 export interface AIAccount {
   id: string
   providerId: 'claude' | 'chatgpt' | 'gemini' | 'custom'
   name: string
+  displayName?: string
+  email?: string
+  role?: UserRole
+  subscriptionTier?: string
+  status?: UserStatus
   url: string
   partition: string
   cliConfigDir?: string
@@ -36,7 +44,9 @@ export interface AIAccount {
   isDefault?: boolean
   usage?: AccountUsage
   envVars?: Record<string, string>
+  notes?: string
   createdAt: number
+  lastActiveAt?: number
 }
 
 export interface CLIAccountAuth {
@@ -46,6 +56,16 @@ export interface CLIAccountAuth {
   authMethod?: string
   configDir?: string
   usage?: AccountUsage
+}
+
+export interface ClipboardClip {
+  id: string
+  text: string
+  preview: string
+  type: 'json' | 'curl' | 'bash' | 'url' | 'code' | 'text'
+  copiedAt: number
+  charCount: number
+  lineCount: number
 }
 
 export interface DirectoryItem {
@@ -111,6 +131,8 @@ declare global {
       getAIAccounts: () => Promise<AIAccount[]>
       saveAIAccount: (account: AIAccount) => Promise<boolean>
       deleteAIAccount: (id: string) => Promise<boolean>
+      exportAccounts: () => Promise<string>
+      importAccounts: (jsonData: string) => Promise<{ success: boolean; count: number; error?: string }>
       getCLIAccountAuth: (account: AIAccount) => Promise<CLIAccountAuth>
       getAccountUsage: (id: string) => Promise<AccountUsage | null>
       saveAccountUsage: (id: string, usage: AccountUsage | null) => Promise<boolean>
@@ -125,10 +147,15 @@ declare global {
       generateHandoffState: (
         cwd: string,
         accountName?: string,
-        taskSummary?: string
+        taskSummary?: string,
+        accountId?: string
       ) => Promise<HandoffResult>
       readClipboardText: () => Promise<string>
       writeClipboardText: (text: string) => Promise<boolean>
+      getClipboardHistory: () => Promise<ClipboardClip[]>
+      clearClipboardHistory: () => Promise<boolean>
+      deleteClipboardItem: (id: string) => Promise<boolean>
+      copyToClipboard: (text: string) => Promise<boolean>
       readClipboardImage: () => Promise<string | null>
       saveClipboardImageBuffer: (buffer: Uint8Array) => Promise<string | null>
       sendApiRequest: (input: ApiRequestInput) => Promise<ApiResponseOutput>
@@ -149,7 +176,28 @@ declare global {
       getGitInfo: (cwd: string) => Promise<GitBranchInfo>
       saveWorkspaceSession: (data: unknown) => Promise<boolean>
       loadWorkspaceSession: () => Promise<unknown>
-      getOAuthLoopbackUrl: (providerId?: string) => Promise<string>
+      getUserAppData: () => Promise<{
+        version?: number
+        notes?: { id: string; title: string; content: string; updatedAt: number }[]
+        apiSaved?: { id: string; name: string; method: string; url: string; headers: string; body: string }[]
+        apiHistory?: { id: string; method: string; url: string; status: number; durationMs: number; at: number }[]
+        keepAwake?: boolean
+        stopwatch?: { running: boolean; accumulatedMs: number; startTime: number | null }
+        terminalFontSize?: number
+        swarmHistory?: string[]
+        updatedAt?: number
+      }>
+      updateUserAppData: (patch: {
+        notes?: { id: string; title: string; content: string; updatedAt: number }[]
+        apiSaved?: { id: string; name: string; method: string; url: string; headers: string; body: string }[]
+        apiHistory?: { id: string; method: string; url: string; status: number; durationMs: number; at: number }[]
+        keepAwake?: boolean
+        stopwatch?: { running: boolean; accumulatedMs: number; startTime: number | null }
+        terminalFontSize?: number
+        swarmHistory?: string[]
+      }) => Promise<Record<string, unknown>>
+      getUserDataInfo: () => Promise<{ userDataPath: string }>
+      getOAuthLoopbackUrl: (providerId?: string, accountId?: string) => Promise<string>
       saveGoogleSSOCredentials: (accountId: string, email: string) => Promise<boolean>
       openGoogleLoginWindow: (
         partition: string,

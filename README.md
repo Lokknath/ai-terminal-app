@@ -39,10 +39,10 @@ Built with **Electron 44**, **React 19**, **TypeScript 5.9**, **xterm.js 5.3**, 
 ### 1. Universal Credential & Profile Isolation
 - **Simultaneous Provider Accounts**: Run concurrent Claude Code, OpenAI Codex, and Google Gemini sessions with zero credential leakage or OAuth token collisions.
 - **Dedicated Sandbox Paths**:
-  - **Gemini / Antigravity CLI**: Dynamically isolated to `~/.gemini/antigravity-cli-<accountKey>/`.
-  - **Claude Code**: Sandboxed configuration in `~/.claude-<accountKey>.json`.
-  - **OpenAI Codex**: Sandboxed profiles in `~/.codex-<accountKey>.json`.
-- **Hardware-Encrypted Secrets**: API tokens and OAuth keys are encrypted using the operating system's native cryptographic vault via Electron `safeStorage` (Apple Keychain, Windows DPAPI, Linux Libsecret).
+  - **Gemini / Antigravity CLI**: Isolated to `~/.gemini-<accountId>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, shim `bin/agy`, and `ZDOTDIR` `.nexus-zdotdir` precedence.
+  - **Claude Code**: Isolated directory in `~/.claude-<accountId>/` (`CLAUDE_CONFIG_DIR`).
+  - **OpenAI Codex**: Isolated home in `~/.codex-<accountId>/` (`CODEX_HOME`) with file-backed auth storage.
+- **Hardware-Encrypted Secrets**: API tokens and OAuth keys are encrypted using the operating system's native cryptographic vault via Electron `safeStorage` (Apple Keychain, Windows DPAPI, Linux Libsecret) inside `0o600` atomic `userData` files.
 - 📖 *Read the deep-dive: [Universal Credential Isolation Guide](docs/UNIVERSAL_CREDENTIAL_ISOLATION.md)*.
 
 ### 2. Autonomous Swarm Orchestration & Telemetry
@@ -91,8 +91,8 @@ Built with **Electron 44**, **React 19**, **TypeScript 5.9**, **xterm.js 5.3**, 
 - **CORS-Free Execution**: Dispatches HTTP/HTTPS requests directly through Electron's main process, bypassing browser CORS restrictions.
 
 ### 9. Run-When-Away Sleep Prevention
-- **System Power Guard**: Uses Electron's native `powerSaveBlocker` to automatically prevent system sleep while any agent in the swarm is working.
-- **Manual Toggle**: One-click coffee cup (<kbd>☕</kbd>) icon in the status bar to toggle keep-awake mode at will.
+- **Opt-In System Power Guard**: Uses Electron's native `powerSaveBlocker` (`prevent-app-suspension`) when the user enables **Keep-Awake** or enables per-terminal **Run When Away** on active tasks. Defaults to OFF so battery sleep works normally unless enabled.
+- **Manual Toggle**: One-click coffee cup (<kbd>☕</kbd>) icon in the status bar (or via <kbd>⌘K</kbd>) to enable Keep-Awake or clear all active sleep assertions cleanly.
 
 ### 10. Multi-Account Isolated Web Browser & Notes
 - **Partition Isolation**: Run separate, concurrent logins for Claude.ai, ChatGPT, and Google Gemini using isolated Electron session partitions (`persist:account-<id>`).

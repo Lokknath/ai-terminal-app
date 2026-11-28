@@ -12,8 +12,9 @@ export function stripAnsi(text: string): string {
   return text.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '')
 }
 
-// Regex matching questions where an agent pauses for user permission or choice
+// Regex matching questions where an agent pauses for user permission, choice, or interaction
 const WAITING_PATTERNS = [
+  // Standard questions & approvals
   /allow\s+[^\r\n?]+\?/i,
   /do you want to\s+[^\r\n?]+\?/i,
   /are you sure you want to\s+[^\r\n?]+\?/i,
@@ -21,15 +22,50 @@ const WAITING_PATTERNS = [
   /run command\s+[^\r\n?]+\?/i,
   /(?:\[|\()(?:\s*y\/n|\s*yes\/no|\s*Y\/n|\s*y\/N|\s*approve|\s*confirm|\s*allow|\s*accept)(?:\]|\))/i,
   /\b(?:\[Y\/n\]|\[y\/N\]|\(y\/n\))\b/i,
-  /press (?:enter|return) to continue/i,
-  /select an option:/i,
-  /use arrow keys/i,
-  /approval required/i,
-  /requires permission/i,
   /\(y\)es\s*\/\s*\(n\)o/i,
+
+  // File access & tool permissions
+  /allow\s+(?:file\s+)?access\s+(?:to\s+)?[^\r\n?]+/i,
+  /permission\s+(?:to\s+)?(?:read|write|access|edit)\s+[^\r\n?]+/i,
+  /allow\s+(?:claude|agy|gemini|codex)\s+to\s+[^\r\n?]+/i,
+  /allow\s+tool\s+[^\r\n?]+/i,
+  /file\s+access\s+required/i,
+  /requires\s+permission/i,
+  /approval\s+required/i,
+  /confirm\s+changes\?/i,
+  /apply\s+(?:this\s+)?change\?/i,
+
+  // Enter & continuation prompts
+  /press\s+(?:enter|return)\s+to\s+(?:continue|proceed|accept|confirm)/i,
+  /\[enter\s+to\s+continue\]/i,
+  /hit\s+enter\s+to/i,
+  /select\s+an\s+option:/i,
+  /use arrow keys/i,
   /enter choice:/i,
   /waiting for (?:user|confirmation|approval)/i
 ]
+
+/**
+ * Intelligently determines whether a waiting prompt expects a direct Enter ('\r')
+ * or an approval ('y\r').
+ */
+export function getSuggestedAutoInput(
+  promptQuestion?: string,
+  tailText = ''
+): { key: '\r' | 'y\r'; label: 'Enter' | 'Approve (y)' } {
+  const combined = `${promptQuestion || ''} ${tailText}`.toLowerCase()
+  if (
+    /press (?:enter|return)/.test(combined) ||
+    /\[enter/.test(combined) ||
+    /hit enter/.test(combined) ||
+    /continue\.\.\./.test(combined) ||
+    /to accept/.test(combined) ||
+    /select an option/.test(combined)
+  ) {
+    return { key: '\r', label: 'Enter' }
+  }
+  return { key: 'y\r', label: 'Approve (y)' }
+}
 
 // Regex matching ongoing agent activity
 const WORKING_PATTERNS = [

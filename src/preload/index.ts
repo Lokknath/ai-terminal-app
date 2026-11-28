@@ -49,6 +49,16 @@ export interface CLIAccountAuth {
   usage?: AccountUsage
 }
 
+export interface ClipboardClip {
+  id: string
+  text: string
+  preview: string
+  type: 'json' | 'curl' | 'bash' | 'url' | 'code' | 'text'
+  copiedAt: number
+  charCount: number
+  lineCount: number
+}
+
 export interface DirectoryItem {
   name: string
   path: string
@@ -113,6 +123,9 @@ const api = {
   saveAIAccount: (account: AIAccount): Promise<boolean> =>
     ipcRenderer.invoke('save-ai-account', account),
   deleteAIAccount: (id: string): Promise<boolean> => ipcRenderer.invoke('delete-ai-account', id),
+  exportAccounts: (): Promise<string> => ipcRenderer.invoke('export-accounts'),
+  importAccounts: (jsonData: string): Promise<{ success: boolean; count: number; error?: string }> =>
+    ipcRenderer.invoke('import-accounts', jsonData),
   getCLIAccountAuth: (account: AIAccount): Promise<CLIAccountAuth> =>
     ipcRenderer.invoke('get-cli-account-auth', account),
   getAccountUsage: (id: string): Promise<AccountUsage | null> =>
@@ -137,14 +150,21 @@ const api = {
   generateHandoffState: (
     cwd: string,
     accountName?: string,
-    taskSummary?: string
+    taskSummary?: string,
+    accountId?: string
   ): Promise<HandoffResult> =>
-    ipcRenderer.invoke('generate-handoff-state', cwd, accountName, taskSummary),
+    ipcRenderer.invoke('generate-handoff-state', cwd, accountName, taskSummary, accountId),
 
   // ─── Clipboard Utilities (Token & Image Paste) ────────
   readClipboardText: (): Promise<string> => ipcRenderer.invoke('read-clipboard-text'),
   writeClipboardText: (text: string): Promise<boolean> =>
     ipcRenderer.invoke('write-clipboard-text', text),
+  getClipboardHistory: (): Promise<unknown[]> => ipcRenderer.invoke('get-clipboard-history'),
+  clearClipboardHistory: (): Promise<boolean> => ipcRenderer.invoke('clear-clipboard-history'),
+  deleteClipboardItem: (id: string): Promise<boolean> =>
+    ipcRenderer.invoke('delete-clipboard-item', id),
+  copyToClipboard: (text: string): Promise<boolean> =>
+    ipcRenderer.invoke('copy-to-clipboard', text),
   readClipboardImage: (): Promise<string | null> => ipcRenderer.invoke('read-clipboard-image'),
   saveClipboardImageBuffer: (buffer: Uint8Array): Promise<string | null> =>
     ipcRenderer.invoke('save-clipboard-image-buffer', buffer),
@@ -176,8 +196,14 @@ const api = {
   saveWorkspaceSession: (data: unknown): Promise<boolean> =>
     ipcRenderer.invoke('save-workspace-session', data),
   loadWorkspaceSession: (): Promise<unknown> => ipcRenderer.invoke('load-workspace-session'),
-  getOAuthLoopbackUrl: (providerId?: string): Promise<string> =>
-    ipcRenderer.invoke('get-oauth-loopback-url', providerId),
+  getUserAppData: (): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('get-user-app-data'),
+  updateUserAppData: (patch: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('update-user-app-data', patch),
+  getUserDataInfo: (): Promise<{ userDataPath: string }> =>
+    ipcRenderer.invoke('get-user-data-info'),
+  getOAuthLoopbackUrl: (providerId?: string, accountId?: string): Promise<string> =>
+    ipcRenderer.invoke('get-oauth-loopback-url', providerId, accountId),
   saveGoogleSSOCredentials: (accountId: string, email: string): Promise<boolean> =>
     ipcRenderer.invoke('save-google-sso-credentials', accountId, email),
   openGoogleLoginWindow: (
