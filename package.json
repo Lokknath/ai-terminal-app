@@ -2,6 +2,9 @@
   "name": "ai-terminal-app",
   "version": "1.0.0",
   "description": "Autonomous AI Agent Swarm Workspace, Terminal Multiplexer, and API Studio powered by Electron, React, and TypeScript",
+  "engines": {
+    "node": ">=20.9.0 <26.0.0 || >=26.15.1"
+  },
   "main": "./out/main/index.js",
   "author": "Loknath Surabhi <slokknath@gmail.com> (https://github.com/Lokknath)",
   "homepage": "https://github.com/Lokknath/ai-terminal-app#readme",
@@ -64,5 +67,8 @@
   "browserslist": [
     "Chrome >= 120",
     "last 2 Chrome versions"
-  ]
+  ],
+  "overrides": {
+    "tar": "^8.0.2"
+  }
 }
