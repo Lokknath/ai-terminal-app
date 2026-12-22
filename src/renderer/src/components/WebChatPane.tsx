@@ -29,8 +29,10 @@ import {
   Clipboard,
   Globe2,
   Activity,
-  Plus
+  Plus,
+  SquareArrowOutUpRight
 } from 'lucide-react'
+import { isMainWindow } from '../utils/window'
 
 interface WebChatPaneProps {
   id?: string
@@ -62,6 +64,7 @@ interface WebChatPaneProps {
   onQuickResize?: (percent: number) => void
   onMaximize?: () => void
   onDock?: () => void
+  onMoveWindow?: () => void
   onClose: () => void
   onUrlChange?: (newUrl: string) => void
 }
@@ -82,6 +85,7 @@ export default function WebChatPane({
   onQuickResize,
   onMaximize,
   onDock,
+  onMoveWindow,
   onClose,
   onUrlChange
 }: WebChatPaneProps): JSX.Element {
@@ -153,6 +157,13 @@ export default function WebChatPane({
     const detectGoogleAuthEmail = async (): Promise<void> => {
       if (!webview) return
       try {
+        // Any page can put an email in its markup; only believe Google's own hosts.
+        const { protocol, hostname } = new URL(webview.getURL())
+        if (
+          protocol !== 'https:' ||
+          !['accounts.google.com', 'myaccount.google.com', 'gemini.google.com'].includes(hostname)
+        )
+          return
         const detected = await webview.executeJavaScript(`
           (() => {
             try {
@@ -1037,6 +1048,18 @@ export default function WebChatPane({
               onMouseOut={(e) => (e.currentTarget.style.color = '#888')}
             >
               <Maximize2 size={13} />
+            </button>
+          )}
+
+          {onMoveWindow && (
+            <button
+              type="button"
+              className="pane-icon-button"
+              onClick={onMoveWindow}
+              title={isMainWindow ? 'Move to New Window' : 'Move Back to Main Window'}
+              aria-label={isMainWindow ? 'Move to new window' : 'Move back to main window'}
+            >
+              <SquareArrowOutUpRight size={13} />
             </button>
           )}
 

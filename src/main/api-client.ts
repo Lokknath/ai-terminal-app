@@ -3,6 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import zlib from 'node:zlib'
 import { URL } from 'node:url'
+import { isLocalNetworkHost, isSensitiveHeader } from './security'
 
 export interface ApiRequestInput {
   id: string
@@ -10,6 +11,13 @@ export interface ApiRequestInput {
   url: string
   headers: Record<string, string>
   body?: string
+  timeoutMs?: number
+  followRedirects?: boolean
+}
+
+export interface ApiRedirectHop {
+  status: number
+  url: string
 }
 
 export interface ApiResponseOutput {
@@ -21,6 +29,8 @@ export interface ApiResponseOutput {
   durationMs: number
   sizeBytes: number
   truncated: boolean
+  binaryPreviewDataUrl?: string
+  redirectChain?: ApiRedirectHop[]
 }
 
 const methods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
@@ -101,7 +111,21 @@ function validate(input: ApiRequestInput): ApiRequestInput {
     }
   }
 
-  return { id: input.id, method, url: url.toString(), headers, body: sanitizedBody }
+  const timeoutMs =
+    typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs)
+      ? Math.max(1000, Math.min(120_000, Math.round(input.timeoutMs)))
+      : 30_000
+  const followRedirects = input.followRedirects !== false
+
+  return {
+    id: input.id,
+    method,
+    url: url.toString(),
+    headers,
+    body: sanitizedBody,
+    timeoutMs,
+    followRedirects
+  }
 }
 
 interface NodeResponse {
@@ -111,6 +135,7 @@ interface NodeResponse {
   body: string
   sizeBytes: number
   truncated: boolean
+  binaryPreviewDataUrl?: string
   location?: string
 }
 
@@ -140,21 +165,16 @@ function executeNodeRequest(
       }
 
       // Add Accept-Encoding for automated decompression
+      const supportsZstd = typeof (zlib as { createZstdDecompress?: unknown }).createZstdDecompress === 'function'
       if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'accept-encoding')) {
-        reqHeaders['Accept-Encoding'] = 'gzip, deflate, br'
+        reqHeaders['Accept-Encoding'] = supportsZstd ? 'gzip, deflate, br, zstd' : 'gzip, deflate, br'
       }
 
       if (body && method !== 'GET' && method !== 'HEAD') {
         reqHeaders['Content-Length'] = String(Buffer.byteLength(body))
       }
 
-      const isLocalHost =
-        parsedUrl.hostname === 'localhost' ||
-        parsedUrl.hostname === '127.0.0.1' ||
-        parsedUrl.hostname === '::1' ||
-        parsedUrl.hostname.startsWith('192.168.') ||
-        parsedUrl.hostname.startsWith('10.') ||
-        parsedUrl.hostname.endsWith('.local')
+      const isLocalHost = isLocalNetworkHost(parsedUrl.hostname)
 
       const reqOptions: https.RequestOptions = {
         method,
@@ -178,14 +198,18 @@ function executeNodeRequest(
           }
 
           let stream: NodeJS.ReadableStream = res
-          const encoding = (res.headers['content-encoding'] || '').toLowerCase()
+          const encoding = (res.headers['content-encoding'] || '').trim().toLowerCase()
           try {
-            if (encoding === 'gzip') {
+            if (encoding === 'gzip' || encoding === 'x-gzip') {
               stream = res.pipe(zlib.createGunzip())
             } else if (encoding === 'deflate') {
               stream = res.pipe(zlib.createInflate())
             } else if (encoding === 'br') {
               stream = res.pipe(zlib.createBrotliDecompress())
+            } else if (encoding === 'zstd' && supportsZstd) {
+              const createZstd = (zlib as unknown as { createZstdDecompress: () => NodeJS.ReadWriteStream })
+                .createZstdDecompress
+              stream = res.pipe(createZstd())
             }
           } catch {
             // If decompressor creation fails, fallback to raw stream
@@ -203,6 +227,9 @@ function executeNodeRequest(
               if (remaining > 0) chunks.push(chunk.subarray(0, remaining))
               totalBytes += remaining
               truncated = true
+              if (stream !== res && 'destroy' in stream && typeof (stream as { destroy?: () => void }).destroy === 'function') {
+                ;(stream as { destroy: () => void }).destroy()
+              }
               if ('destroy' in res && typeof res.destroy === 'function') {
                 res.destroy()
               }
@@ -224,10 +251,15 @@ function executeNodeRequest(
               contentType.includes('application/gzip')
 
             let fullBody = ''
+            let binaryPreviewDataUrl: string | undefined
             if (isBinary) {
               const fullBuffer = Buffer.concat(chunks)
+              const mime = contentType.split(';')[0].trim() || 'application/octet-stream'
+              if (contentType.startsWith('image/') && !truncated && fullBuffer.length <= 2 * 1024 * 1024) {
+                binaryPreviewDataUrl = `data:${mime};base64,${fullBuffer.toString('base64')}`
+              }
               const previewLength = Math.min(fullBuffer.length, 64 * 1024)
-              fullBody = `[Binary Content: ${totalBytes} bytes, Content-Type: ${contentType || 'unknown'}]\nBase64 Preview: data:${contentType || 'application/octet-stream'};base64,${fullBuffer.subarray(0, previewLength).toString('base64')}`
+              fullBody = `[Binary Content: ${totalBytes} bytes, Content-Type: ${contentType || 'unknown'}]\nBase64 Preview: data:${mime};base64,${fullBuffer.subarray(0, previewLength).toString('base64')}`
             } else {
               fullBody = Buffer.concat(chunks).toString('utf8')
             }
@@ -240,6 +272,7 @@ function executeNodeRequest(
               body: fullBody,
               sizeBytes: totalBytes,
               truncated,
+              binaryPreviewDataUrl,
               location: Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
             })
           })
@@ -279,11 +312,12 @@ export function initApiClient(): void {
       if (requests.has(key)) throw new Error('This request is already running.')
       const controller = new AbortController()
       requests.set(key, { controller, sender: event.sender })
+      const timeoutMs = input.timeoutMs || 30_000
       let timedOut = false
       const timer = setTimeout(() => {
         timedOut = true
         controller.abort()
-      }, 30_000)
+      }, timeoutMs)
       const abortOnSenderClose = (): void => controller.abort()
       event.sender.once('destroyed', abortOnSenderClose)
 
@@ -292,13 +326,18 @@ export function initApiClient(): void {
       let method = input.method
       let body = input.body
       const headers = { ...input.headers }
+      const redirectChain: ApiRedirectHop[] = []
 
       try {
         for (let redirect = 0; redirect <= 5; redirect++) {
           const res = await executeNodeRequest(currentUrl, method, headers, body, controller)
 
           const location = res.location
-          if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+          if (
+            input.followRedirects !== false &&
+            [301, 302, 303, 307, 308].includes(res.status) &&
+            location
+          ) {
             let next: URL | undefined
             try {
               next = parseHttpUrl(new URL(location, currentUrl).toString())
@@ -308,22 +347,27 @@ export function initApiClient(): void {
 
             if (next) {
               if (redirect === 5) throw new Error('Too many redirects (maximum 5).')
+              redirectChain.push({ status: res.status, url: currentUrl })
               if (
                 res.status === 303 ||
                 ((res.status === 301 || res.status === 302) && method === 'POST')
               ) {
                 method = 'GET'
                 body = ''
+                for (const hKey of Object.keys(headers)) {
+                  if (hKey.toLowerCase() === 'content-type' || hKey.toLowerCase() === 'content-length') {
+                    delete headers[hKey]
+                  }
+                }
               }
 
-              // Strip sensitive authentication credentials if crossing to a different origin
+              // Strip sensitive authentication credentials case-insensitively if crossing to a different origin
               if (next.origin !== new URL(currentUrl).origin) {
-                delete headers['Authorization']
-                delete headers['authorization']
-                delete headers['Cookie']
-                delete headers['cookie']
-                delete headers['Proxy-Authorization']
-                delete headers['proxy-authorization']
+                for (const hKey of Object.keys(headers)) {
+                  if (isSensitiveHeader(hKey)) {
+                    delete headers[hKey]
+                  }
+                }
               }
 
               currentUrl = next.toString()
@@ -339,13 +383,19 @@ export function initApiClient(): void {
             body: res.body,
             durationMs: Math.round(performance.now() - start),
             sizeBytes: res.sizeBytes,
-            truncated: res.truncated
+            truncated: res.truncated,
+            ...(res.binaryPreviewDataUrl ? { binaryPreviewDataUrl: res.binaryPreviewDataUrl } : {}),
+            ...(redirectChain.length > 0 ? { redirectChain } : {})
           }
         }
         throw new Error('Too many redirects.')
       } catch (error) {
         if (controller.signal.aborted) {
-          throw new Error(timedOut ? 'Request timed out after 30 seconds.' : 'Request cancelled.')
+          throw new Error(
+            timedOut
+              ? `Request timed out after ${Math.round(timeoutMs / 1000)} seconds.`
+              : 'Request cancelled.'
+          )
         }
         throw error
       } finally {

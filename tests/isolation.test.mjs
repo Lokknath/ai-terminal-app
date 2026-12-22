@@ -86,10 +86,117 @@ test('getAccountEnv isolates all providers and sets AGY_CLI_FORCE_FILE_TOKEN_STO
       createdAt: 1
     })
     assert.equal(gem.GEMINI_DIR, '~/.gemini-2')
+    assert.equal(gem.ANTIGRAVITY_APP_DATA_DIR, '~/.gemini-2/.gemini/antigravity-cli')
     assert.equal(gem.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1')
     assert.deepEqual(getAccountEnv(undefined), {})
+
+    // Primary/default accounts without custom cliConfigDir keep standard home CLI profiles intact
+    assert.deepEqual(
+      getAccountEnv({
+        id: 'gemini-default',
+        providerId: 'gemini',
+        name: 'Gemini (Main)',
+        partition: 'persist:account-gemini-default',
+        isDefault: true,
+        createdAt: 1
+      }),
+      {}
+    )
+    assert.deepEqual(
+      getAccountEnv({
+        id: 'claude-default',
+        providerId: 'claude',
+        name: 'Claude.ai (Main)',
+        partition: 'persist:account-claude-default',
+        isDefault: true,
+        createdAt: 1
+      }),
+      {}
+    )
+    // A secondary account marked default with an explicit isolated folder stays isolated
+    assert.equal(
+      getAccountEnv({
+        id: 'gemini-mom',
+        providerId: 'gemini',
+        name: 'Gemini (mom)',
+        partition: 'persist:account-gemini-mom',
+        cliConfigDir: '~/.gemini-geminimom',
+        isDefault: true,
+        createdAt: 1
+      }).GEMINI_DIR,
+      '~/.gemini-geminimom'
+    )
   } finally {
     loaded.cleanup()
+  }
+})
+
+test('buildSanitizedBaseEnv strips leaked parent agent/provider vars and setupIsolatedAgyEnvironment isolates two agy accounts', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-agy-iso-'))
+  const fakeHome = path.join(tmpRoot, 'home')
+  const fakeLocalBin = path.join(fakeHome, '.local', 'bin')
+  fs.mkdirSync(fakeLocalBin, { recursive: true })
+  const realAgy = path.join(fakeLocalBin, 'agy')
+  fs.writeFileSync(realAgy, '#!/bin/sh\necho REAL_AGY\n', { mode: 0o755 })
+
+  const origHome = process.env.HOME
+  process.env.HOME = fakeHome
+  const loaded = await loadTsModule(
+    'src/main/pty-manager.ts',
+    fakeHome,
+    'export { setupIsolatedAgyEnvironment };'
+  )
+  try {
+    const sanitized = loaded.mod.buildSanitizedBaseEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: fakeHome,
+      ANTIGRAVITY_AGENT: '1',
+      ANTIGRAVITY_LS_ADDRESS: 'localhost:61753',
+      ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf',
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-1',
+      GEMINI_API_KEY: 'leaked-key',
+      CLAUDE_CONFIG_DIR: '/tmp/leaked-claude',
+      CODEX_HOME: '/tmp/leaked-codex',
+      ZDOTDIR: '/tmp/leaked-zdotdir'
+    })
+    assert.equal(sanitized.PATH, '/usr/bin:/bin')
+    assert.equal(sanitized.ANTIGRAVITY_AGENT, undefined)
+    assert.equal(sanitized.ANTIGRAVITY_LS_ADDRESS, undefined)
+    assert.equal(sanitized.ANTIGRAVITY_CSRF_TOKEN, undefined)
+    assert.equal(sanitized.GEMINI_API_KEY, undefined)
+    assert.equal(sanitized.CLAUDE_CONFIG_DIR, undefined)
+    assert.equal(sanitized.CODEX_HOME, undefined)
+    assert.equal(sanitized.ZDOTDIR, undefined)
+
+    const profA = path.join(fakeHome, '.gemini-acc-a')
+    const profB = path.join(fakeHome, '.gemini-acc-b')
+    const resA = loaded.mod.setupIsolatedAgyEnvironment(profA, [fakeLocalBin], {
+      GEMINI_DIR: profA,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1'
+    })
+    const resB = loaded.mod.setupIsolatedAgyEnvironment(profB, [fakeLocalBin], {
+      GEMINI_DIR: profB,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+      GEMINI_API_KEY: 'explicit-b-key'
+    })
+    assert.ok(resA && resB)
+    assert.notEqual(resA.binDir, resB.binDir)
+
+    const shimA = fs.readFileSync(path.join(resA.binDir, 'agy'), 'utf8')
+    const shimB = fs.readFileSync(path.join(resB.binDir, 'agy'), 'utf8')
+    assert.match(shimA, new RegExp(`HOME='${profA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`))
+    assert.match(shimA, /-u ANTIGRAVITY_LS_ADDRESS/)
+    assert.match(shimA, /-u GEMINI_API_KEY/)
+    assert.match(shimA, /AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1/)
+    assert.match(shimA, /XDG_CACHE_HOME=/)
+    assert.match(shimA, /CLOUDSDK_CONFIG=/)
+
+    assert.match(shimB, new RegExp(`HOME='${profB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`))
+    assert.equal(shimB.includes('-u GEMINI_API_KEY'), false)
+  } finally {
+    process.env.HOME = origHome
+    loaded.cleanup()
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
 

@@ -114,13 +114,13 @@ export function initFileManager(mainWindow?: BrowserWindow): void {
         }).catch(() => ({ stdout: '' }))
         gitBranch = branchRes.stdout.trim()
 
-        const statusRes = await execPromise('git status -s', {
+        const statusRes = await execPromise('git -c core.fsmonitor=false status -s', {
           cwd: resolved,
           timeout: 3000
         }).catch(() => ({ stdout: '' }))
         gitStatus = statusRes.stdout.trim()
 
-        const diffRes = await execPromise('git diff --stat', {
+        const diffRes = await execPromise('git -c core.fsmonitor=false diff --no-ext-diff --stat', {
           cwd: resolved,
           timeout: 3000
         }).catch(() => ({ stdout: '' }))

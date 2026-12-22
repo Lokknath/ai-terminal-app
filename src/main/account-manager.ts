@@ -7,8 +7,10 @@ import crypto from 'crypto'
 import { readCodexUsage } from './usage-limits'
 import { readClaudeUsage } from './claude-usage'
 import { getSystemPath } from './agent-registry'
-import { getOAuthLoopbackUrl, setOAuthCallbackListener } from './oauth-server'
 import { backupCorruptFile, writeAtomicJson } from './user-data-store'
+import { buildSanitizedBaseEnv } from './pty-manager'
+import { getWindowId, sessionFileFor } from './window-manager'
+import { isBlockedEnvKey, isGoogleIdentityUrl, isSafeProfileDir, removeProfileCredentials } from './security'
 
 const execFilePromise = promisify(execFile)
 
@@ -57,6 +59,8 @@ export interface AIAccount {
   profileDir?: string
   googleEmail?: string
   isDefault?: boolean
+  /** Fixed at creation: this account owns the standard ~/.claude, ~/.codex or ~/.gemini folder. */
+  usesHomeDir?: boolean
   usage?: AccountUsage
   envVars?: Record<string, string>
   notes?: string
@@ -153,11 +157,31 @@ type StoredAccount = Omit<AIAccount, 'envVars'> & {
 }
 
 let mutationQueue: Promise<unknown> = Promise.resolve()
+const inFlightCliAuth = new Map<string, Promise<CLIAccountAuth>>()
 
 function serializeMutation<T>(operation: () => Promise<T>): Promise<T> {
   const result = mutationQueue.then(operation, operation)
   mutationQueue = result.catch(() => undefined)
   return result
+}
+
+const BUILTIN_HOME_IDS = new Set(['claude-default', 'chatgpt-default', 'gemini-default'])
+// Encrypted blobs we could not open (locked keychain, re-signed build). Kept so a
+// later write does not erase the user's keys.
+const unreadableSecrets = new Map<string, string>()
+
+/** Force an account onto its own web partition and CLI folder. */
+function isolateAccount(account: AIAccount, others: AIAccount[]): void {
+  const rest = others.filter((a) => a.id !== account.id)
+  while (rest.some((a) => a.partition === account.partition)) {
+    account.partition = `${account.partition}-${account.id}`
+  }
+  if (account.cliConfigDir) {
+    const dir = path.resolve(getAccountCLIConfigDir(account))
+    if (rest.some((a) => path.resolve(getAccountCLIConfigDir(a)) === dir)) {
+      account.cliConfigDir = undefined
+    }
+  }
 }
 
 function getLocalSecretKey(): Buffer {
@@ -222,7 +246,8 @@ async function encryptEnvVars(envVars: Record<string, string>): Promise<string> 
 async function decryptEnvVars(encryptedStr: string): Promise<Record<string, string>> {
   if (encryptedStr.startsWith('fallback:')) {
     const decrypted = decryptWithLocalSecret(encryptedStr)
-    return decrypted ? (JSON.parse(decrypted) as Record<string, string>) : {}
+    if (!decrypted) throw new Error('Stored secrets could not be decrypted')
+    return JSON.parse(decrypted) as Record<string, string>
   }
   try {
     const buf = Buffer.from(encryptedStr, 'base64')
@@ -238,7 +263,8 @@ async function decryptEnvVars(encryptedStr: string): Promise<Record<string, stri
     console.warn('[Account Manager] safeStorage decrypt error, trying local secret fallback:', err)
   }
   const fallbackDec = decryptWithLocalSecret(encryptedStr)
-  return fallbackDec ? (JSON.parse(fallbackDec) as Record<string, string>) : {}
+  if (!fallbackDec) throw new Error('Stored secrets could not be decrypted')
+  return JSON.parse(fallbackDec) as Record<string, string>
 }
 
 export async function readAccounts(): Promise<AIAccount[]> {
@@ -264,8 +290,10 @@ export async function readAccounts(): Promise<AIAccount[]> {
             if (acc.envVarsEncrypted) {
               try {
                 envVars = await decryptEnvVars(acc.envVarsEncrypted)
+                unreadableSecrets.delete(acc.id)
               } catch {
-                envVars = {}
+                envVars = undefined
+                unreadableSecrets.set(acc.id, acc.envVarsEncrypted)
               }
             }
             const { envVarsEncrypted: _encrypted, ...account } = acc
@@ -289,8 +317,22 @@ export async function readAccounts(): Promise<AIAccount[]> {
             updatedDefaults = true
           }
         }
+        // Decide once which account owns each home CLI folder, so later changes to
+        // "default" never move another account onto those credentials.
+        for (const account of accounts) {
+          if (account.usesHomeDir !== undefined) continue
+          account.usesHomeDir =
+            BUILTIN_HOME_IDS.has(account.id) ||
+            (Boolean(account.isDefault) &&
+              !account.cliConfigDir &&
+              !accounts.some(
+                (a) => a.providerId === account.providerId && BUILTIN_HOME_IDS.has(a.id)
+              ))
+          updatedDefaults = true
+        }
         if (updatedDefaults) {
-          void serializeMutation(() => writeAccounts(accounts)).catch((e) =>
+          // Re-read inside the queue so a stale snapshot cannot undo a newer change.
+          void serializeMutation(async () => writeAccounts(await readAccounts())).catch((e) =>
             console.warn('Could not persist updated defaults:', e)
           )
         }
@@ -303,11 +345,10 @@ export async function readAccounts(): Promise<AIAccount[]> {
     backupCorruptFile(getAccountsFile())
   }
   // Seed defaults when no valid saved accounts file exists (fresh install or recovered corruption).
-  if (!fs.existsSync(getAccountsFile())) {
-    await serializeMutation(() => writeAccounts(DEFAULT_ACCOUNTS))
-    return DEFAULT_ACCOUNTS
-  }
-  return DEFAULT_ACCOUNTS
+  // Written directly: queueing here deadlocks when the caller is itself a queued mutation.
+  const defaults = DEFAULT_ACCOUNTS.map((a) => ({ ...a, usesHomeDir: BUILTIN_HOME_IDS.has(a.id) }))
+  if (!fs.existsSync(getAccountsFile())) writeAtomicJson(getAccountsFile(), defaults, 0o600)
+  return defaults
 }
 
 export async function writeAccounts(accounts: AIAccount[]): Promise<void> {
@@ -315,12 +356,19 @@ export async function writeAccounts(accounts: AIAccount[]): Promise<void> {
   const stored: StoredAccount[] = await Promise.all(
     accounts.map(async (account) => {
       const { envVars, ...metadata } = account
-      if (!envVars || Object.keys(envVars).length === 0) return metadata
+      if (!envVars || Object.keys(envVars).length === 0) {
+        const kept = unreadableSecrets.get(account.id)
+        return kept ? { ...metadata, envVarsEncrypted: kept } : metadata
+      }
       const encrypted = await encryptEnvVars(envVars)
       return { ...metadata, envVarsEncrypted: encrypted }
     })
   )
   writeAtomicJson(file, stored, 0o600)
+  // Other windows hold their own copy of the account list.
+  for (const window of BrowserWindow.getAllWindows?.() ?? []) {
+    window.webContents.send('accounts-changed')
+  }
 }
 
 export function getAccountCLIConfigDir(account: AIAccount): string {
@@ -332,7 +380,18 @@ export function getAccountCLIConfigDir(account: AIAccount): string {
     return account.cliConfigDir
   }
 
-  // Every account is isolated to its own designated profile folder
+  // Primary/default accounts without an explicit isolated folder use the standard home CLI dir
+  // so existing CLI histories (~/.claude, ~/.codex, ~/.gemini) remain intact.
+  const isDefaultProfile = account.usesHomeDir === true || BUILTIN_HOME_IDS.has(account.id)
+  if (isDefaultProfile) {
+    if (account.providerId === 'claude') return path.join(home, '.claude')
+    if (account.providerId === 'chatgpt') return path.join(home, '.codex')
+    if (account.providerId === 'gemini' || (account.providerId as string) === 'antigravity') {
+      return path.join(home, '.gemini')
+    }
+  }
+
+  // Every secondary account is isolated to its own designated profile folder
   if (account.providerId === 'claude') {
     return path.join(home, `.claude-${account.id}`)
   }
@@ -475,7 +534,7 @@ export function initAccountManager(): void {
       const sanitizedEnvVars: Record<string, string> = {}
       if (rawAccount.envVars && typeof rawAccount.envVars === 'object' && !Array.isArray(rawAccount.envVars)) {
         for (const [k, v] of Object.entries(rawAccount.envVars)) {
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === 'string') {
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !isBlockedEnvKey(k) && typeof v === 'string') {
             sanitizedEnvVars[k] = v
           }
         }
@@ -496,7 +555,9 @@ export function initAccountManager(): void {
         url: validatedUrl,
         partition,
         cliConfigDir:
-          typeof rawAccount.cliConfigDir === 'string'
+          typeof rawAccount.cliConfigDir === 'string' &&
+          // eslint-disable-next-line no-control-regex
+          !/[\x00-\x1f\x7f]/.test(rawAccount.cliConfigDir)
             ? rawAccount.cliConfigDir.trim() || undefined
             : undefined,
         googleEmail:
@@ -516,6 +577,11 @@ export function initAccountManager(): void {
 
       const accounts = await readAccounts()
       const index = accounts.findIndex((a) => a.id === account.id)
+      account.usesHomeDir =
+        index >= 0
+          ? accounts[index].usesHomeDir
+          : !accounts.some((a) => a.providerId === account.providerId)
+      isolateAccount(account, accounts)
 
       // If marked default, clear default from other accounts of the SAME provider
       if (account.isDefault) {
@@ -560,6 +626,15 @@ export function initAccountManager(): void {
       await writeAccounts(accounts)
 
       if (deleted) {
+        try {
+          removeProfileCredentials(
+            getAccountCLIConfigDir(deleted),
+            app.getPath('home'),
+            accounts.map(getAccountCLIConfigDir)
+          )
+        } catch (err) {
+          console.warn('[Account Manager] Could not remove login files:', err)
+        }
         const partitionStillUsed = accounts.some((a) => a.partition === deleted.partition)
         if (!partitionStillUsed && /^persist:[a-zA-Z0-9_-]+$/.test(deleted.partition)) {
           try {
@@ -651,6 +726,7 @@ export function initAccountManager(): void {
           if (item.envVars && typeof item.envVars === 'object' && !Array.isArray(item.envVars)) {
             for (const [k, v] of Object.entries(item.envVars)) {
               if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || typeof v !== 'string') continue
+              if (isBlockedEnvKey(k)) continue
               if (v !== '••••••••') {
                 mergedEnv[k] = v
               }
@@ -673,8 +749,8 @@ export function initAccountManager(): void {
             url: validatedUrl,
             partition,
             cliConfigDir:
-              typeof item.cliConfigDir === 'string'
-                ? item.cliConfigDir.trim() || undefined
+              typeof item.cliConfigDir === 'string' && isSafeProfileDir(item.cliConfigDir.trim())
+                ? item.cliConfigDir.trim()
                 : idx >= 0
                   ? existing[idx].cliConfigDir
                   : undefined,
@@ -693,6 +769,12 @@ export function initAccountManager(): void {
             lastActiveAt: Date.now(),
             envVars: Object.keys(mergedEnv).length > 0 ? mergedEnv : undefined
           }
+
+          normalized.usesHomeDir =
+            idx >= 0
+              ? existing[idx].usesHomeDir
+              : !existing.some((a) => a.providerId === normalized.providerId)
+          isolateAccount(normalized, existing)
 
           if (idx >= 0) {
             existing[idx] = normalized
@@ -729,15 +811,23 @@ export function initAccountManager(): void {
   // Detect CLI Google/OAuth auth status & usage asynchronously without blocking UI thread
   ipcMain.handle(
     'get-cli-account-auth',
-    async (_event, account: AIAccount): Promise<CLIAccountAuth> => {
+    async (_event, requested: AIAccount): Promise<CLIAccountAuth> => {
+      // Trust the saved record over whatever the renderer sent.
+      const account =
+        (await readAccounts()).find((a) => a.id === requested?.id) ?? requested
       const cfgDir = getAccountCLIConfigDir(account)
-      const home = app.getPath('home')
-      const isDefaultDir =
-        cfgDir === path.join(home, '.claude') ||
-        cfgDir === path.join(home, '.codex') ||
-        cfgDir === path.join(home, '.gemini')
+      const inFlightKey = `${account.id}:${account.providerId}:${cfgDir}:${account.googleEmail || ''}:${account.envVars?.GEMINI_API_KEY ? '1' : '0'}`
+      const existingCheck = inFlightCliAuth.get(inFlightKey)
+      if (existingCheck) return existingCheck
 
-      const envPath = getSystemPath()
+      const checkPromise = (async (): Promise<CLIAccountAuth> => {
+        const home = app.getPath('home')
+        const isDefaultDir =
+          cfgDir === path.join(home, '.claude') ||
+          cfgDir === path.join(home, '.codex') ||
+          cfgDir === path.join(home, '.gemini')
+
+        const envPath = getSystemPath()
 
       if (account.providerId === 'claude') {
         // Prefer the CLI's own answer. A credential file alone cannot prove that
@@ -747,7 +837,7 @@ export function initAccountManager(): void {
             timeout: 8000,
             encoding: 'utf-8',
             env: {
-              ...process.env,
+              ...buildSanitizedBaseEnv(process.env),
               PATH: envPath,
               ...(isDefaultDir ? {} : { CLAUDE_CONFIG_DIR: cfgDir })
             }
@@ -857,7 +947,11 @@ export function initAccountManager(): void {
           const { stdout, stderr } = await execFilePromise('codex', ['login', 'status'], {
             timeout: 8000,
             encoding: 'utf-8',
-            env: { ...process.env, PATH: envPath, ...(isDefaultDir ? {} : { CODEX_HOME: cfgDir }) }
+            env: {
+              ...buildSanitizedBaseEnv(process.env),
+              PATH: envPath,
+              ...(isDefaultDir ? {} : { CODEX_HOME: cfgDir })
+            }
           }).catch((err) => ({ stdout: err.stdout || '', stderr: err.stderr || '' }))
           const status = `${stdout}\n${stderr}`
           if (/\b(?:not )?logged in\b/i.test(status)) {
@@ -921,20 +1015,7 @@ export function initAccountManager(): void {
       }
 
       if (account.providerId === 'gemini' || (account.providerId as string) === 'antigravity') {
-        const isPrimary = Boolean(account.isDefault)
-
-        // 1. If the account already has an authenticated Google SSO email, report it
-        if (account.googleEmail) {
-          return {
-            loggedIn: true,
-            email: account.googleEmail,
-            configDir: cfgDir,
-            subscriptionType: 'Gemini Advanced',
-            authMethod: 'google-sso'
-          }
-        }
-
-        // 2. Check if the account has an API key configured
+        // 1. Check if the account has an API key configured
         if (account.envVars?.GEMINI_API_KEY) {
           return {
             loggedIn: true,
@@ -945,86 +1026,69 @@ export function initAccountManager(): void {
           }
         }
 
-        // 3. Check if the account's partition has active Google/Gemini session cookies
-        if (account.partition) {
-          try {
-            const ses = session.fromPartition(account.partition)
-            const cookies = await ses.cookies.get({})
-            const hasGoogleAuth = cookies.some(
-              (c) =>
-                (c.name === '__Secure-1PSID' || c.name === 'SID' || c.name === 'SSID') &&
-                c.domain &&
-                c.domain.includes('google.com')
-            )
-            if (hasGoogleAuth) {
-              let detectedEmail: string | undefined
-              for (const c of cookies) {
-                if (c.value) {
-                  const m = c.value.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i)
-                  if (m && !m[1].endsWith('google.com') && !m[1].endsWith('gstatic.com') && !m[1].endsWith('googleapis.com')) {
-                    detectedEmail = m[1]
-                    break
-                  }
-                }
-              }
-
-              const resolvedEmail =
-                detectedEmail || (isPrimary ? 'Gemini (Active Session)' : `${account.name} (Active)`)
-
-              // Persist detected email to account store
-              if (detectedEmail && (detectedEmail !== account.googleEmail || detectedEmail !== account.email)) {
-                void serializeMutation(async () => {
-                  const accs = await readAccounts()
-                  const acc = accs.find((a) => a.id === account.id)
-                  if (acc) {
-                    acc.googleEmail = detectedEmail
-                    acc.email = detectedEmail
-                    if (!acc.subscriptionTier) acc.subscriptionTier = 'Gemini Advanced'
-                    await writeAccounts(accs)
-                  }
-                })
-              }
-
-              return {
-                loggedIn: true,
-                email: resolvedEmail,
-                configDir: cfgDir,
-                subscriptionType: 'Gemini Advanced (Google Auth)',
-                authMethod: 'google-sso'
-              }
-            }
-          } catch {
-            /* ignore session check error */
-          }
-        }
-
-        // 4. Check for Antigravity / Gemini CLI OAuth token or auth credential files in this account's isolated directory.
-        // Do NOT treat settings.json alone as logged in (pty-manager writes settings.json before login).
+        // 2. Check for Antigravity / Gemini CLI OAuth credential files in this account's isolated directory.
+        // Do NOT treat jetski_state.pbtxt or settings.json alone as logged in (agy creates them before login).
         const profileCredentialFiles = [
           path.join(cfgDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-          path.join(cfgDir, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'),
           path.join(cfgDir, 'antigravity-cli', 'antigravity-oauth-token'),
-          path.join(cfgDir, 'antigravity-cli', 'jetski_state.pbtxt'),
           path.join(cfgDir, 'credentials.json'),
           path.join(cfgDir, 'oauth_credentials.json'),
           ...(isDefaultDir
             ? [
                 path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-                path.join(home, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'),
                 path.join(home, '.gemini', 'credentials.json'),
                 path.join(home, '.gemini', 'oauth_credentials.json')
               ]
             : [])
         ]
-        const hasProfile = profileCredentialFiles.some((f) => fs.existsSync(f))
+        const hasTokenFile = profileCredentialFiles.some((f) => fs.existsSync(f))
 
-        if (hasProfile) {
+        // 3. Detect the actual authenticated email from this profile's agy CLI logs (without reading token secrets).
+        let detectedCliEmail: string | undefined
+        const logDirs = [
+          path.join(cfgDir, '.gemini', 'antigravity-cli', 'log'),
+          path.join(cfgDir, 'antigravity-cli', 'log'),
+          ...(isDefaultDir ? [path.join(home, '.gemini', 'antigravity-cli', 'log')] : [])
+        ]
+        for (const logDir of logDirs) {
+          try {
+            if (!fs.existsSync(logDir)) continue
+            const logFiles = fs
+              .readdirSync(logDir)
+              .filter((f) => f.startsWith('cli-') && f.endsWith('.log'))
+              .map((f) => {
+                const full = path.join(logDir, f)
+                return { full, mtimeMs: fs.statSync(full).mtimeMs }
+              })
+              .sort((a, b) => b.mtimeMs - a.mtimeMs)
+              .slice(0, 3)
+
+            for (const { full } of logFiles) {
+              const content = fs.readFileSync(full, 'utf-8')
+              const matches = [
+                ...content.matchAll(
+                  /(?:OAuth: authenticated successfully as |applyAuthResult: email=)([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
+                )
+              ]
+              if (matches.length > 0) {
+                detectedCliEmail = matches[matches.length - 1][1]
+                break
+              }
+            }
+            if (detectedCliEmail) break
+          } catch {
+            /* ignore log inspection error */
+          }
+        }
+
+        const hasKeychainDefaultAuth = isDefaultDir && Boolean(detectedCliEmail)
+        if (hasTokenFile || hasKeychainDefaultAuth) {
           return {
             loggedIn: true,
-            email: account.googleEmail || `${account.name} (Active)`,
+            email: detectedCliEmail || account.googleEmail || `${account.name} (Active)`,
             configDir: cfgDir,
             subscriptionType: 'Gemini Subscription',
-            authMethod: 'profile-detected'
+            authMethod: detectedCliEmail ? 'agy-cli' : 'profile-detected'
           }
         }
 
@@ -1034,7 +1098,15 @@ export function initAccountManager(): void {
         }
       }
 
-      return { loggedIn: false, configDir: cfgDir }
+        return { loggedIn: false, configDir: cfgDir }
+      })()
+
+      inFlightCliAuth.set(inFlightKey, checkPromise)
+      try {
+        return await checkPromise
+      } finally {
+        inFlightCliAuth.delete(inFlightKey)
+      }
     }
   )
 
@@ -1085,7 +1157,7 @@ export function initAccountManager(): void {
               const detected = userEmail
               void serializeMutation(async () => {
                 const accs = await readAccounts()
-                const acc = accs.find((a) => a.partition === partition)
+                const acc = accs.find((a) => a.partition === partition && a.providerId === 'gemini')
                 if (acc && acc.googleEmail !== detected) {
                   acc.googleEmail = detected
                   await writeAccounts(accs)
@@ -1103,14 +1175,10 @@ export function initAccountManager(): void {
   )
 
   // Disk-backed workspace session persistence across system/app restarts
-  const getWorkspaceSessionFile = (): string => {
-    return path.join(app.getPath('userData'), 'workspace-session.json')
-  }
-
-  ipcMain.handle('save-workspace-session', async (_event, data: unknown) => {
+  ipcMain.handle('save-workspace-session', async (event, data: unknown) => {
     try {
       if (!data || typeof data !== 'object' || Array.isArray(data)) return false
-      const file = getWorkspaceSessionFile()
+      const file = sessionFileFor(getWindowId(event.sender))
       writeAtomicJson(file, data, 0o600)
       return true
     } catch (err) {
@@ -1119,9 +1187,9 @@ export function initAccountManager(): void {
     }
   })
 
-  ipcMain.handle('load-workspace-session', async () => {
+  ipcMain.handle('load-workspace-session', async (event) => {
+    const file = sessionFileFor(getWindowId(event.sender))
     try {
-      const file = getWorkspaceSessionFile()
       if (fs.existsSync(file)) {
         try {
           fs.chmodSync(file, 0o600)
@@ -1132,17 +1200,9 @@ export function initAccountManager(): void {
       }
       return null
     } catch {
-      backupCorruptFile(getWorkspaceSessionFile())
+      backupCorruptFile(file)
       return null
     }
-  })
-
-  // External loopback URL generator
-  ipcMain.handle('get-oauth-loopback-url', (_e, providerId?: string, accountId?: string) => {
-    return getOAuthLoopbackUrl(
-      typeof providerId === 'string' ? providerId : 'gemini',
-      typeof accountId === 'string' ? accountId : undefined
-    )
   })
 
   // Save Google SSO Credentials
@@ -1150,10 +1210,9 @@ export function initAccountManager(): void {
     'save-google-sso-credentials',
     async (_event, accountId: string, email: string) => {
       return serializeMutation(async () => {
+        if (typeof email !== 'string' || !/^[^\s@]{1,64}@[^\s@]{1,190}$/.test(email)) return false
         const accounts = await readAccounts()
-        const target =
-          accounts.find((a) => a.id === accountId) ||
-          (accountId ? null : accounts.find((a) => a.providerId === 'gemini'))
+        const target = accounts.find((a) => a.id === accountId && a.providerId === 'gemini')
         if (target) {
           target.googleEmail = email
           await writeAccounts(accounts)
@@ -1171,6 +1230,10 @@ export function initAccountManager(): void {
       return new Promise<{ success: boolean; email?: string }>((resolve) => {
         try {
           const targetPartition = partition || 'persist:account-gemini-default'
+          if (!/^persist:[a-zA-Z0-9_-]+$/.test(targetPartition)) {
+            resolve({ success: false })
+            return
+          }
           const authWin = new BrowserWindow({
             width: 540,
             height: 700,
@@ -1198,7 +1261,7 @@ export function initAccountManager(): void {
                   c.domain.includes('google.com')
               )
 
-              if (hasAuth) {
+              if (hasAuth && isGoogleIdentityUrl(authWin.webContents.getURL())) {
                 resolved = true
                 let email: string | undefined = undefined
 
@@ -1286,6 +1349,7 @@ export function initAccountManager(): void {
 
           const inspectInput = async (): Promise<void> => {
             try {
+              if (!isGoogleIdentityUrl(authWin.webContents.getURL())) return
               const val = await authWin.webContents.executeJavaScript(`
                 (() => {
                   const input = document.querySelector('input[type="email"], #identifierId, input[name="identifier"]');
@@ -1335,20 +1399,4 @@ export function initAccountManager(): void {
       })
     }
   )
-
-  // Listen to external OAuth callbacks caught by the local loopback server
-  setOAuthCallbackListener((payload) => {
-    if (payload.email) {
-      void serializeMutation(async () => {
-        const accs = await readAccounts()
-        const target =
-          (payload.accountId && accs.find((a) => a.id === payload.accountId)) ||
-          accs.find((a) => a.providerId === payload.providerId)
-        if (target) {
-          target.googleEmail = payload.email
-          await writeAccounts(accs)
-        }
-      })
-    }
-  })
 }

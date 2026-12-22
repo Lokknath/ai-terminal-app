@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { isMainWindow } from '../utils/window'
 import {
   Activity,
   AlertCircle,
@@ -355,12 +356,43 @@ export default function HeaderBar({
   const workingCount = state.terminals.filter((t) => t.agentState?.status === 'working').length
   const waitingTerminals = state.terminals.filter((t) => t.agentState?.status === 'waiting')
   const waitingCount = waitingTerminals.length
+  const approvalCount = waitingTerminals.filter(
+    (t) => (t.agentState?.waitingKind || 'approval') === 'approval'
+  ).length
+  const selectionCount = waitingTerminals.filter(
+    (t) => t.agentState?.waitingKind === 'selection'
+  ).length
+  const questionCount = waitingTerminals.filter(
+    (t) => t.agentState?.waitingKind === 'question'
+  ).length
+  const waitingBadgeLabel =
+    approvalCount === waitingCount
+      ? `${waitingCount} Blocked`
+      : selectionCount === waitingCount
+        ? `${waitingCount} Selection`
+        : questionCount === waitingCount
+          ? `${waitingCount} Question`
+          : `${waitingCount} Needs Input`
+  const doneTerminals = state.terminals.filter((t) => t.agentState?.status === 'done')
+  const doneCount = doneTerminals.length
 
   const handleJumpToWaiting = (): void => {
     if (waitingTerminals.length > 0) {
       const currentIndex = waitingTerminals.findIndex((t) => t.id === state.activeSessionId)
       const nextIndex = (currentIndex + 1) % waitingTerminals.length
       const targetId = waitingTerminals[nextIndex].id
+      dispatch({ type: 'SET_MODE', mode: 'code' })
+      dispatch({ type: 'UNDOCK_SESSION', id: targetId })
+      dispatch({ type: 'SET_ACTIVE_SESSION', id: targetId })
+      dispatch({ type: 'SET_FOCUS_SESSION', id: targetId })
+    }
+  }
+
+  const handleJumpToDone = (): void => {
+    if (doneTerminals.length > 0) {
+      const currentIndex = doneTerminals.findIndex((t) => t.id === state.activeSessionId)
+      const nextIndex = (currentIndex + 1) % doneTerminals.length
+      const targetId = doneTerminals[nextIndex].id
       dispatch({ type: 'SET_MODE', mode: 'code' })
       dispatch({ type: 'UNDOCK_SESSION', id: targetId })
       dispatch({ type: 'SET_ACTIVE_SESSION', id: targetId })
@@ -498,7 +530,9 @@ export default function HeaderBar({
         </button>
 
         <nav className="header-modes" aria-label="Workspace mode">
-          {modes.map(({ mode, label, shortcut, icon: Icon }) => (
+          {modes
+            .filter(({ mode }) => isMainWindow || (mode !== 'api' && mode !== 'notes'))
+            .map(({ mode, label, shortcut, icon: Icon }) => (
             <button
               type="button"
               key={mode}
@@ -643,15 +677,15 @@ export default function HeaderBar({
         )}
 
         {/* Swarm Status Indicator */}
-        {waitingCount > 0 ? (
+        {waitingCount > 0 && (
           <button
             type="button"
             className="header-control swarm-status-badge is-waiting"
             onClick={handleJumpToWaiting}
             title={
               waitingCount > 1
-                ? `${waitingCount} agents waiting for approval/input. Click to cycle through.`
-                : '1 agent waiting for approval/input. Click to jump.'
+                ? `${waitingCount} sessions waiting for user input (${approvalCount} approval, ${selectionCount} selection, ${questionCount} question). Click to cycle.`
+                : '1 session waiting for user input/selection/question. Click to jump.'
             }
             style={{
               borderColor: 'rgba(245, 158, 11, 0.6)',
@@ -663,12 +697,13 @@ export default function HeaderBar({
             }}
           >
             <AlertCircle size={14} className="animate-pulse" />
-            <span>{waitingCount} Blocked</span>
+            <span>{waitingBadgeLabel}</span>
           </button>
-        ) : workingCount > 0 ? (
+        )}
+        {workingCount > 0 && (
           <div
             className="header-control swarm-status-badge is-working"
-            title={`${workingCount} agent(s) actively working`}
+            title={`${workingCount} session(s) actively working`}
             style={{
               borderColor: 'rgba(16, 185, 129, 0.4)',
               backgroundColor: 'rgba(16, 185, 129, 0.12)',
@@ -679,9 +714,27 @@ export default function HeaderBar({
             }}
           >
             <Loader2 size={13} className="animate-spin" />
-            <span>{workingCount} Active</span>
+            <span>{workingCount} Working</span>
           </div>
-        ) : null}
+        )}
+        {doneCount > 0 && (
+          <button
+            type="button"
+            className="header-control swarm-status-badge is-done"
+            onClick={handleJumpToDone}
+            title={`${doneCount} session(s) completed a turn. Click to inspect.`}
+            style={{
+              borderColor: 'rgba(52, 211, 153, 0.35)',
+              backgroundColor: 'rgba(16, 185, 129, 0.1)',
+              color: '#34d399',
+              fontWeight: 500,
+              fontSize: '12px',
+              gap: '5px'
+            }}
+          >
+            <span>✓ {doneCount} Done</span>
+          </button>
+        )}
 
         {/* Clipboard History Shortcut Button */}
         <button

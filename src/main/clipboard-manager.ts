@@ -2,6 +2,7 @@ import { clipboard, ipcMain, app } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { backupCorruptFile, writeAtomicJson } from './user-data-store'
+import { looksLikeSecret } from './security'
 
 export interface ClipboardClip {
   id: string
@@ -26,7 +27,14 @@ function startClipboardPolling(): void {
   pollInterval = setInterval(async () => {
     try {
       const text = await clipboard.readText()
-      if (text && typeof text === 'string' && text.trim() && text.trim() !== lastTrackedText.trim()) {
+      if (!text || typeof text !== 'string' || text === lastTrackedText) return
+      // Password managers mark their copies as concealed.
+      if (await clipboard.has('org.nspasteboard.ConcealedType')) {
+        lastTrackedText = text
+        return
+      }
+      const trimmed = text.trim()
+      if (trimmed && trimmed !== lastTrackedText.trim()) {
         recordClip(text)
       }
     } catch {
@@ -163,6 +171,8 @@ export function recordClip(text: string): ClipboardClip | null {
   const trimmed = boundedText.trim()
   if (!trimmed || trimmed === lastTrackedText.trim()) return null
   lastTrackedText = boundedText
+  // Passwords and tokens must never reach the on-disk history.
+  if (looksLikeSecret(boundedText)) return null
 
   // Remove duplicate if already present
   clips = clips.filter((c) => c.text.trim() !== trimmed)

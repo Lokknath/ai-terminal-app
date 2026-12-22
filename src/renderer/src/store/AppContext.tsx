@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useReducer, useContext, useEffect, ReactNode, Dispatch } from 'react'
+import { isMainWindow } from '../utils/window'
 import { AIAccount } from '../types'
 
 // ─── Types ───────────────────────────────────────────
@@ -24,8 +25,11 @@ export interface AgentSession {
   linkedTerminalId?: string
 }
 
+export type WaitingKind = 'approval' | 'selection' | 'question'
+
 export interface TerminalAgentState {
   status: AgentStatus
+  waitingKind?: WaitingKind
   promptQuestion?: string
   question?: string
   lastActiveAt: number
@@ -139,6 +143,7 @@ export type AppAction =
 function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case 'SET_MODE':
+      if (!isMainWindow && (action.mode === 'api' || action.mode === 'notes')) return state
       return { ...state, mode: action.mode }
     case 'SET_VIEW_MODE':
       return { ...state, viewMode: action.viewMode }

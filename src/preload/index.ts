@@ -1,5 +1,41 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { electronAPI } from '@electron-toolkit/preload'
+
+const SEND_CHANNELS = /^pty-(create|write|resize|kill|restart|reconnect)$/
+const LISTEN_CHANNELS =
+  /^(pty-(out|error|exit|history)-.+|oauth-protocol-opened|notification-focus-terminal)$/
+
+function allow(pattern: RegExp, channel: string): string {
+  if (typeof channel !== 'string' || !pattern.test(channel)) {
+    throw new Error(`Blocked IPC channel: ${String(channel)}`)
+  }
+  return channel
+}
+
+// Listeners declare their own payload types.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Listener = (event: undefined, ...args: any[]) => void
+
+const electronBridge = {
+  ipcRenderer: {
+    send: (channel: string, ...args: unknown[]): void =>
+      ipcRenderer.send(allow(SEND_CHANNELS, channel), ...args),
+    on: (channel: string, listener: Listener): (() => void) => {
+      const wrapped = (_e: unknown, ...args: unknown[]): void => listener(undefined, ...args)
+      ipcRenderer.on(allow(LISTEN_CHANNELS, channel), wrapped)
+      return () => ipcRenderer.removeListener(channel, wrapped)
+    },
+    once: (channel: string, listener: Listener): void => {
+      ipcRenderer.once(allow(LISTEN_CHANNELS, channel), (_e, ...args) =>
+        listener(undefined, ...args)
+      )
+    },
+    removeAllListeners: (channel: string): void => {
+      ipcRenderer.removeAllListeners(allow(LISTEN_CHANNELS, channel))
+    }
+  }
+}
+
+export type ElectronBridge = typeof electronBridge
 
 export interface AccountUsage {
   usedTokens?: number
@@ -85,6 +121,13 @@ export interface ApiRequestInput {
   url: string
   headers: Record<string, string>
   body?: string
+  timeoutMs?: number
+  followRedirects?: boolean
+}
+
+export interface ApiRedirectHop {
+  status: number
+  url: string
 }
 
 export interface ApiResponseOutput {
@@ -96,6 +139,8 @@ export interface ApiResponseOutput {
   durationMs: number
   sizeBytes: number
   truncated: boolean
+  binaryPreviewDataUrl?: string
+  redirectChain?: ApiRedirectHop[]
 }
 
 export interface ListeningPort {
@@ -113,7 +158,24 @@ export interface GitBranchInfo {
 }
 
 // Custom APIs for renderer
+const windowId =
+  process.argv.find((arg) => arg.startsWith('--nexus-window='))?.split('=')[1] ?? 'main'
+
+const subscribe = (channel: string, cb: () => void): (() => void) => {
+  const listener = (): void => cb()
+  ipcRenderer.on(channel, listener)
+  return () => ipcRenderer.removeListener(channel, listener)
+}
+
 const api = {
+  // ─── Windows ──────────────────────────────────
+  windowId,
+  movePaneToWindow: (pane: unknown, target: 'new' | 'main'): Promise<boolean> =>
+    ipcRenderer.invoke('window-move-pane', pane, target),
+  takeWindowPanes: (): Promise<unknown[]> => ipcRenderer.invoke('window-take-panes'),
+  onPanesAvailable: (cb: () => void): (() => void) => subscribe('window-panes-available', cb),
+  onAccountsChanged: (cb: () => void): (() => void) => subscribe('accounts-changed', cb),
+
   // ─── BYOA Detection ───────────────────────────
   detectCLIAgents: (): Promise<{ cmd: string; name: string; providerId: string; path: string }[]> =>
     ipcRenderer.invoke('detect-cli-agents'),
@@ -202,8 +264,6 @@ const api = {
     ipcRenderer.invoke('update-user-app-data', patch),
   getUserDataInfo: (): Promise<{ userDataPath: string }> =>
     ipcRenderer.invoke('get-user-data-info'),
-  getOAuthLoopbackUrl: (providerId?: string, accountId?: string): Promise<string> =>
-    ipcRenderer.invoke('get-oauth-loopback-url', providerId, accountId),
   saveGoogleSSOCredentials: (accountId: string, email: string): Promise<boolean> =>
     ipcRenderer.invoke('save-google-sso-credentials', accountId, email),
   openGoogleLoginWindow: (
@@ -233,14 +293,14 @@ const api = {
 
 if (process.contextIsolated) {
   try {
-    contextBridge.exposeInMainWorld('electron', electronAPI)
+    contextBridge.exposeInMainWorld('electron', electronBridge)
     contextBridge.exposeInMainWorld('api', api)
   } catch (error) {
     console.error(error)
   }
 } else {
   // @ts-ignore (define in dts)
-  window.electron = electronAPI
+  window.electron = electronBridge
   // @ts-ignore (define in dts)
   window.api = api
 }

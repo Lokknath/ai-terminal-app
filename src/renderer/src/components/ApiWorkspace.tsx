@@ -1,23 +1,27 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Braces,
   Clock3,
   Code2,
   Copy,
+  Download,
   FileCode,
   History,
+  KeyRound,
   Play,
   Plus,
   Save,
+  Search,
   Send,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   X
 } from 'lucide-react'
 import type { ApiResponseOutput } from '../../../preload/index'
 import {
-  parseCurlCommand,
+  parseApiImport,
   curlToAxios,
   axiosToCurl,
   curlToFetch,
@@ -42,8 +46,22 @@ interface HistoryItem {
   at: number
 }
 
+interface EnvVarItem {
+  id: string
+  key: string
+  value: string
+  enabled: boolean
+}
+
+interface QueryParamRow {
+  id: string
+  key: string
+  value: string
+}
+
 const savedKey = 'nexus-api-saved-v1'
 const historyKey = 'nexus-api-history-v1'
+const envVarsKey = 'nexus-api-env-v1'
 const privateHeader = /^(authorization|cookie|proxy-authorization|x-api-key)\s*:/i
 
 function safeHistoryUrl(value: string): string {
@@ -57,6 +75,73 @@ function safeHistoryUrl(value: string): string {
   } catch {
     return value
   }
+}
+
+function normalizeRequestUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed)) return trimmed
+  return `http://${trimmed}`
+}
+
+function interpolateVariables(input: string, envVars: EnvVarItem[]): string {
+  if (!input || !input.includes('{{')) return input
+  const map = new Map<string, string>()
+  for (const item of envVars) {
+    const k = item.key.trim()
+    if (item.enabled && k) map.set(k, item.value)
+  }
+  return input.replace(/\{\{([A-Za-z0-9_.-]+)\}\}/g, (match, key: string) =>
+    map.has(key) ? (map.get(key) as string) : match
+  )
+}
+
+function parseQueryRowsFromUrl(rawUrl: string): QueryParamRow[] {
+  try {
+    const normalized = normalizeRequestUrl(rawUrl)
+    if (!normalized) return []
+    const parsed = new URL(normalized)
+    return Array.from(parsed.searchParams.entries()).map(([key, value], index) => ({
+      id: `qp-${index}-${key}`,
+      key,
+      value
+    }))
+  } catch {
+    return []
+  }
+}
+
+function buildUrlWithQueryRows(rawUrl: string, rows: QueryParamRow[]): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return rawUrl
+  const hadScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed)
+  try {
+    const parsed = new URL(hadScheme ? trimmed : `http://${trimmed}`)
+    parsed.search = ''
+    for (const row of rows) {
+      if (row.key.trim()) {
+        parsed.searchParams.append(row.key.trim(), row.value)
+      }
+    }
+    const next = parsed.toString()
+    return hadScheme ? next : next.replace(/^http:\/\//, '')
+  } catch {
+    return rawUrl
+  }
+}
+
+function appendMissingHeader(existing: string, name: string, value: string): string {
+  const lines = existing
+    .split('\n')
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0)
+  const lowerTarget = name.toLowerCase()
+  const exists = lines.some((l) => {
+    const colon = l.indexOf(':')
+    return colon > 0 && l.slice(0, colon).trim().toLowerCase() === lowerTarget
+  })
+  if (exists) return existing
+  return [...lines, `${name}: ${value}`].join('\n')
 }
 
 function readArray<T>(key: string): T[] {
@@ -96,8 +181,11 @@ function parseHeaders(text: string): Record<string, string> {
   return result
 }
 
-function prettyBody(body: string, contentType = ''): string {
+function prettyBody(body: string, contentType = '', forceRaw = false): string {
+  if (forceRaw) return body
   if (!/json/i.test(contentType) && !['{', '['].includes(body.trimStart()[0])) return body
+  // Avoid synchronous UI freeze on multi-MB JSON payloads unless user requests formatting
+  if (body.length > 512_000) return body
   try {
     return JSON.stringify(JSON.parse(body), null, 2)
   } catch {
@@ -121,12 +209,22 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
   const [url, setUrl] = useState('')
   const [headers, setHeaders] = useState('')
   const [body, setBody] = useState('')
-  const [saved, setSaved] = useState<SavedRequest[]>(() => readArray(savedKey))
-  const [history, setHistory] = useState<HistoryItem[]>(() => readArray(historyKey))
+  const [saved, setSaved] = useState<SavedRequest[]>([])
+  const [loadedSavedId, setLoadedSavedId] = useState<string | null>(null)
+  const [savedFilter, setSavedFilter] = useState('')
+  const [history, setHistory] = useState<HistoryItem[]>([])
+  const [envVars, setEnvVars] = useState<EnvVarItem[]>([])
+  const [ready, setReady] = useState(false)
+  const [showParamsPanel, setShowParamsPanel] = useState(false)
+  const [showEnvPanel, setShowEnvPanel] = useState(false)
+  const [timeoutMs, setTimeoutMs] = useState<number>(30_000)
+  const [followRedirects, setFollowRedirects] = useState(true)
   const [response, setResponse] = useState<ApiResponseOutput | null>(null)
   const [responseTab, setResponseTab] = useState<'body' | 'headers' | 'axios' | 'curl' | 'fetch'>(
     'body'
   )
+  const [rawView, setRawView] = useState(false)
+  const [responseSearch, setResponseSearch] = useState('')
   const [activeId, setActiveId] = useState<string | null>(null)
   const activeRequestRef = useRef<string | null>(null)
   const [error, setError] = useState('')
@@ -134,34 +232,67 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
   const [showImportModal, setShowImportModal] = useState(false)
   const [importCurlText, setImportCurlText] = useState('')
 
-  const getParsedCurlCurrent = (): ParsedCurl => {
-    let parsedHeaders: Record<string, string> = {}
+  const queryRows = useMemo(() => parseQueryRowsFromUrl(url), [url])
+
+  const store = (patch: Parameters<typeof window.api.updateUserAppData>[0]): void => {
+    void window.api
+      .updateUserAppData(patch)
+      .catch(() => setError('Could not save on this device.'))
+  }
+
+  const persistEnvVars = (next: EnvVarItem[]): void => {
+    setEnvVars(next)
+    store({ apiEnv: next })
+  }
+
+  const getInterpolatedRequest = (): {
+    resolvedUrl: string
+    resolvedHeaders: Record<string, string>
+    resolvedBody: string
+  } => {
+    const resolvedUrl = normalizeRequestUrl(interpolateVariables(url, envVars))
+    const interpolatedHeadersText = interpolateVariables(headers, envVars)
+    let resolvedHeaders: Record<string, string> = {}
     try {
-      parsedHeaders = parseHeaders(headers)
+      resolvedHeaders = parseHeaders(interpolatedHeadersText)
     } catch {
-      // ignore
+      resolvedHeaders = {}
     }
+    const resolvedBody = interpolateVariables(body, envVars)
+    return { resolvedUrl, resolvedHeaders, resolvedBody }
+  }
+
+  const getParsedCurlCurrent = (): ParsedCurl => {
+    const { resolvedUrl, resolvedHeaders, resolvedBody } = getInterpolatedRequest()
     return {
       method,
-      url,
-      headers: parsedHeaders,
-      body
+      url: resolvedUrl || url.trim(),
+      headers: resolvedHeaders,
+      body: resolvedBody
     }
+  }
+
+  const cancelActiveRequest = (): void => {
+    if (!activeRequestRef.current) return
+    window.api.cancelApiRequest(activeRequestRef.current)
+    activeRequestRef.current = null
+    setActiveId(null)
+    setError('Request canceled by user.')
   }
 
   const copyAsCurl = async (): Promise<void> => {
     setError('')
-    if (!url.trim()) {
+    const { resolvedUrl, resolvedHeaders, resolvedBody } = getInterpolatedRequest()
+    if (!resolvedUrl) {
       setError('Enter a URL first to generate a cURL command.')
       return
     }
-    let parsedHeaders: Record<string, string> = {}
-    try {
-      parsedHeaders = parseHeaders(headers)
-    } catch {
-      // ignore
-    }
-    const curl = axiosToCurl({ method, url: url.trim(), headers: parsedHeaders, body })
+    const curl = axiosToCurl({
+      method,
+      url: resolvedUrl,
+      headers: resolvedHeaders,
+      body: resolvedBody
+    })
     try {
       await window.api.writeClipboardText(curl)
       setNotice('cURL command copied to clipboard.')
@@ -172,11 +303,12 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
 
   const copyAsAxios = async (): Promise<void> => {
     setError('')
-    if (!url.trim()) {
+    const parsed = getParsedCurlCurrent()
+    if (!parsed.url) {
       setError('Enter a URL first to generate Axios code.')
       return
     }
-    const snippet = curlToAxios(getParsedCurlCurrent())
+    const snippet = curlToAxios(parsed)
     try {
       await window.api.writeClipboardText(snippet)
       setNotice('Axios snippet copied to clipboard.')
@@ -187,13 +319,13 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
 
   const handleImportCurl = (runAfterImport = false): void => {
     if (!importCurlText.trim()) {
-      setError('Please paste a cURL command or Axios configuration.')
+      setError('Please paste a cURL command or Axios/fetch snippet.')
       return
     }
     try {
-      const parsed = parseCurlCommand(importCurlText.trim())
+      const parsed = parseApiImport(importCurlText.trim())
       if (!parsed.url) {
-        throw new Error('Could not detect a valid URL in the pasted command.')
+        throw new Error('Could not detect a valid URL in the pasted snippet.')
       }
       setMethod(parsed.method || 'GET')
       setUrl(parsed.url)
@@ -202,47 +334,50 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
         .join('\n')
       setHeaders(headerStr)
       setBody(parsed.body || '')
+      setLoadedSavedId(null)
       setShowImportModal(false)
       setImportCurlText('')
-      setNotice('cURL request parsed and loaded into API Studio.')
+      setNotice('Request parsed and loaded into API Studio.')
       if (runAfterImport) {
         setTimeout(() => void send(parsed.url, parsed.method, parsed.headers, parsed.body), 100)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to parse cURL command.')
+      setError(err instanceof Error ? err.message : 'Failed to parse request snippet.')
     }
   }
 
   useEffect(() => {
     let active = true
-    const hasSavedLocal = Boolean(localStorage.getItem(savedKey))
-    const hasHistoryLocal = Boolean(localStorage.getItem(historyKey))
     window.api
-      ?.getUserAppData?.()
-      .then((data) => {
-        if (!active || !data) return
-        if (!hasSavedLocal && Array.isArray(data.apiSaved) && data.apiSaved.length > 0) {
-          setSaved(data.apiSaved)
-          try {
-            localStorage.setItem(savedKey, JSON.stringify(data.apiSaved))
-          } catch {
-            /* ignore */
-          }
-        } else if (hasSavedLocal && !data.apiSaved?.length && saved.length > 0) {
-          void window.api?.updateUserAppData?.({ apiSaved: saved }).catch(() => {})
+      .getUserAppData()
+      .then(async (data) => {
+        const legacy = {
+          apiSaved: readArray<SavedRequest>(savedKey),
+          apiHistory: readArray<HistoryItem>(historyKey),
+          apiEnv: readArray<EnvVarItem>(envVarsKey)
         }
-        if (!hasHistoryLocal && Array.isArray(data.apiHistory) && data.apiHistory.length > 0) {
-          setHistory(data.apiHistory)
-          try {
-            localStorage.setItem(historyKey, JSON.stringify(data.apiHistory))
-          } catch {
-            /* ignore */
-          }
-        } else if (hasHistoryLocal && !data.apiHistory?.length && history.length > 0) {
-          void window.api?.updateUserAppData?.({ apiHistory: history }).catch(() => {})
+        const next = {
+          apiSaved: legacy.apiSaved.length ? legacy.apiSaved : (data.apiSaved ?? []),
+          apiHistory: legacy.apiHistory.length ? legacy.apiHistory : (data.apiHistory ?? []),
+          apiEnv: legacy.apiEnv.length ? legacy.apiEnv : (data.apiEnv ?? [])
         }
+        if (data.apiLocked) {
+          if (active) setError('Saved API data is locked by the system keychain. Changes are not saved.')
+        } else {
+          await window.api.updateUserAppData(next)
+          for (const key of [savedKey, historyKey, envVarsKey]) localStorage.removeItem(key)
+        }
+        if (!active) return
+        setSaved(next.apiSaved)
+        setHistory(next.apiHistory)
+        setEnvVars(next.apiEnv)
+        setReady(true)
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!active) return
+        setError('Could not load saved API data.')
+        setReady(true)
+      })
 
     return () => {
       active = false
@@ -261,19 +396,21 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     setError('')
     setNotice('')
     setResponse(null)
+    setRawView(false)
     let requestId = ''
     try {
-      let targetUrl = (overrideUrl !== undefined ? overrideUrl : url).trim()
-      if (targetUrl && !/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(targetUrl)) {
-        targetUrl = `http://${targetUrl}`
-      }
+      const rawUrlInput = overrideUrl !== undefined ? overrideUrl : url
+      const targetUrl = normalizeRequestUrl(interpolateVariables(rawUrlInput, envVars))
       const targetMethod = (overrideMethod !== undefined ? overrideMethod : method).toUpperCase()
-      const rawBody = overrideBody !== undefined ? overrideBody : body
+      const rawBody =
+        overrideBody !== undefined ? overrideBody : interpolateVariables(body, envVars)
       const targetBody = targetMethod === 'GET' || targetMethod === 'HEAD' ? '' : rawBody
       const parsed = new URL(targetUrl)
       if (!['http:', 'https:'].includes(parsed.protocol))
         throw new Error('Use an HTTP or HTTPS URL.')
-      const parsedHeaders = { ...(overrideHeaders || parseHeaders(headers)) }
+      const parsedHeaders = {
+        ...(overrideHeaders || parseHeaders(interpolateVariables(headers, envVars)))
+      }
       if (
         targetBody.trim() &&
         /application\/json/i.test(
@@ -309,7 +446,9 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
         method: targetMethod,
         url: parsed.toString(),
         headers: parsedHeaders,
-        body: targetBody
+        body: targetBody,
+        timeoutMs,
+        followRedirects
       })
       setResponse(result)
       setResponseTab('body')
@@ -323,12 +462,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
       }
       setHistory((prev) => {
         const next = [nextItem, ...prev].slice(0, 30)
-        try {
-          localStorage.setItem(historyKey, JSON.stringify(next))
-        } catch {
-          setNotice('Request finished, but history could not be saved.')
-        }
-        void window.api?.updateUserAppData?.({ apiHistory: next }).catch(() => {})
+        store({ apiHistory: next })
         return next
       })
     } catch (cause) {
@@ -339,58 +473,64 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     }
   }
 
-  const saveRequest = (): void => {
+  const saveRequest = (asNew = false): void => {
     setError('')
-    if (!url.trim()) {
+    const normalizedUrl = normalizeRequestUrl(url)
+    if (!normalizedUrl) {
       setError('Enter a URL before saving.')
       return
     }
     const name = (() => {
       try {
-        return new URL(url.trim()).hostname
+        const parsed = new URL(interpolateVariables(normalizedUrl, envVars))
+        const pathTail = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : ''
+        return `${parsed.hostname}${pathTail}`.slice(0, 64)
       } catch {
-        return 'Untitled request'
+        return normalizedUrl.slice(0, 64) || 'Untitled request'
       }
     })()
     const safeHeaders = headers
       .split('\n')
       .filter((line) => !privateHeader.test(line.trim()))
       .join('\n')
-    const next = [
-      { id: crypto.randomUUID(), name, method, url: url.trim(), headers: safeHeaders, body },
-      ...saved
-    ].slice(0, 40)
-    try {
-      localStorage.setItem(savedKey, JSON.stringify(next))
-      setSaved(next)
-      void window.api?.updateUserAppData?.({ apiSaved: next }).catch(() => {})
-      setNotice('Request saved locally. Authorization headers were omitted.')
-    } catch {
-      setError('Could not save this request on this device.')
+
+    const existingIdx =
+      !asNew && loadedSavedId ? saved.findIndex((item) => item.id === loadedSavedId) : -1
+    const targetId = existingIdx >= 0 ? saved[existingIdx].id : crypto.randomUUID()
+    const entry: SavedRequest = {
+      id: targetId,
+      name,
+      method,
+      url: url.trim(),
+      headers: safeHeaders,
+      body
     }
+    const next =
+      existingIdx >= 0
+        ? [entry, ...saved.filter((item) => item.id !== targetId)].slice(0, 40)
+        : [entry, ...saved].slice(0, 40)
+    setSaved(next)
+    setLoadedSavedId(targetId)
+    store({ apiSaved: next })
+    setNotice(
+      existingIdx >= 0
+        ? 'Saved request updated. Authorization headers were omitted.'
+        : 'Request saved locally. Authorization headers were omitted.'
+    )
   }
 
   const removeSaved = (id: string): void => {
     const next = saved.filter((item) => item.id !== id)
-    try {
-      localStorage.setItem(savedKey, JSON.stringify(next))
-      setSaved(next)
-      void window.api?.updateUserAppData?.({ apiSaved: next }).catch(() => {})
-      setNotice('Saved request removed.')
-    } catch {
-      setError('Could not update saved requests.')
-    }
+    setSaved(next)
+    if (loadedSavedId === id) setLoadedSavedId(null)
+    store({ apiSaved: next })
+    setNotice('Saved request removed.')
   }
 
   const clearHistory = (): void => {
-    try {
-      localStorage.removeItem(historyKey)
-      setHistory([])
-      void window.api?.updateUserAppData?.({ apiHistory: [] }).catch(() => {})
-      setNotice('Request history cleared.')
-    } catch {
-      setError('Could not clear request history.')
-    }
+    setHistory([])
+    store({ apiHistory: [] })
+    setNotice('Request history cleared.')
   }
 
   const loadSaved = (item: SavedRequest): void => {
@@ -398,10 +538,33 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
     setUrl(item.url)
     setHeaders(item.headers)
     setBody(item.body)
+    setLoadedSavedId(item.id)
     setResponse(null)
     setError('')
     setNotice(`Loaded ${item.name}.`)
   }
+
+  const formatJsonBody = (): void => {
+    if (!body.trim()) return
+    try {
+      setBody(JSON.stringify(JSON.parse(body), null, 2))
+      setError('')
+      setNotice('Request body formatted as JSON.')
+    } catch {
+      setError('Cannot format: body is not valid JSON.')
+    }
+  }
+
+  const filteredSaved = useMemo(() => {
+    const q = savedFilter.trim().toLowerCase()
+    if (!q) return saved
+    return saved.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.url.toLowerCase().includes(q) ||
+        item.method.toLowerCase().includes(q)
+    )
+  }, [saved, savedFilter])
 
   const contentType = response?.headers['content-type'] || ''
   let responseText = ''
@@ -412,18 +575,42 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
   } else if (responseTab === 'axios') {
     responseText = curlToAxios(getParsedCurlCurrent())
   } else if (responseTab === 'curl') {
-    let parsedHeaders: Record<string, string> = {}
-    try {
-      parsedHeaders = parseHeaders(headers)
-    } catch {
-      // ignore
-    }
-    responseText = axiosToCurl({ method, url: url.trim(), headers: parsedHeaders, body })
+    const { resolvedUrl, resolvedHeaders, resolvedBody } = getInterpolatedRequest()
+    responseText = axiosToCurl({
+      method,
+      url: resolvedUrl || url.trim(),
+      headers: resolvedHeaders,
+      body: resolvedBody
+    })
   } else if (responseTab === 'fetch') {
     responseText = curlToFetch(getParsedCurlCurrent())
   } else {
-    responseText = prettyBody(response?.body || '', contentType)
+    responseText = prettyBody(response?.body || '', contentType, rawView)
   }
+
+  const searchMatches = useMemo(() => {
+    const q = responseSearch.trim().toLowerCase()
+    if (!q || !responseText) return null
+    const lines = responseText.split('\n')
+    const matched = lines.filter((line) => line.toLowerCase().includes(q))
+    return { count: matched.length, text: matched.join('\n') }
+  }, [responseSearch, responseText])
+
+  const displayedResponseText = searchMatches ? searchMatches.text : responseText
+
+  const downloadResponse = (): void => {
+    if (!response) return
+    const ext = /json/i.test(contentType) ? 'json' : /html/i.test(contentType) ? 'html' : 'txt'
+    const blob = new Blob([responseText], { type: 'text/plain;charset=utf-8' })
+    const objUrl = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = objUrl
+    a.download = `nexus-response-${response.status}.${ext}`
+    a.click()
+    URL.revokeObjectURL(objUrl)
+  }
+
+  const activeEnvCount = envVars.filter((v) => v.enabled && v.key.trim()).length
 
   return (
     <main className="studio-workspace api-workspace">
@@ -437,20 +624,45 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
           <Braces size={15} /> HTTP client
         </span>
       </div>
-      <div className="api-layout">
+      <div className="api-layout" inert={!ready}>
         <aside className="studio-sidepanel" aria-label="Saved API requests and history">
           <div className="studio-side-heading">
             <Save size={16} />
             <strong>Saved requests</strong>
             <span>{saved.length}</span>
           </div>
+          {saved.length > 2 && (
+            <div style={{ padding: '0 6px 8px' }}>
+              <input
+                type="text"
+                value={savedFilter}
+                onChange={(e) => setSavedFilter(e.target.value)}
+                placeholder="Filter saved requests..."
+                aria-label="Filter saved requests"
+                style={{
+                  width: '100%',
+                  padding: '5px 8px',
+                  fontSize: '11.5px',
+                  boxSizing: 'border-box'
+                }}
+              />
+            </div>
+          )}
           {saved.length === 0 && (
             <p className="studio-muted">
               Save a request to reuse its URL, method, headers, and body.
             </p>
           )}
-          {saved.map((item) => (
-            <div className="api-saved-row" key={item.id}>
+          {filteredSaved.map((item) => (
+            <div
+              className="api-saved-row"
+              key={item.id}
+              style={
+                loadedSavedId === item.id
+                  ? { outline: '1px solid rgba(117, 157, 255, 0.45)', borderRadius: '8px' }
+                  : undefined
+              }
+            >
               <button type="button" onClick={() => loadSaved(item)}>
                 <b>{item.method}</b>
                 <span>{item.name}</span>
@@ -490,6 +702,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
               onClick={() => {
                 setMethod(item.method)
                 setUrl(item.url)
+                setLoadedSavedId(null)
                 setNotice('Loaded endpoint from history. Query parameters were not saved.')
               }}
             >
@@ -512,13 +725,39 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 <button
                   type="button"
                   className="studio-secondary"
+                  onClick={() => setShowParamsPanel((v) => !v)}
+                  style={
+                    showParamsPanel
+                      ? { borderColor: 'rgba(117, 157, 255, 0.5)', color: '#a5b4fc' }
+                      : undefined
+                  }
+                  title="Edit URL query parameters"
+                >
+                  <SlidersHorizontal size={14} /> Params ({queryRows.length})
+                </button>
+                <button
+                  type="button"
+                  className="studio-secondary"
+                  onClick={() => setShowEnvPanel((v) => !v)}
+                  style={
+                    showEnvPanel || activeEnvCount > 0
+                      ? { borderColor: 'rgba(74, 222, 128, 0.45)', color: '#86efac' }
+                      : undefined
+                  }
+                  title="Manage {{VARIABLE}} placeholders for URLs, headers, and bodies"
+                >
+                  <KeyRound size={14} /> Env ({activeEnvCount})
+                </button>
+                <button
+                  type="button"
+                  className="studio-secondary"
                   onClick={() => setShowImportModal(true)}
                   style={{
                     backgroundColor: 'rgba(99, 102, 241, 0.15)',
                     borderColor: 'rgba(99, 102, 241, 0.35)',
                     color: '#a5b4fc'
                   }}
-                  title="Import a cURL command or Axios request"
+                  title="Import a cURL command or Axios/fetch snippet"
                 >
                   <FileCode size={15} /> Import cURL / Axios
                 </button>
@@ -543,17 +782,17 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                     type="button"
                     className="studio-secondary"
                     onClick={() => {
-                      if (!url.trim()) {
+                      const { resolvedUrl, resolvedHeaders, resolvedBody } = getInterpolatedRequest()
+                      if (!resolvedUrl) {
                         setError('Enter a URL first to run cURL in a terminal.')
                         return
                       }
-                      let parsedHeaders = {}
-                      try {
-                        parsedHeaders = parseHeaders(headers)
-                      } catch {
-                        // ignore
-                      }
-                      const curl = axiosToCurl({ method, url: url.trim(), headers: parsedHeaders, body })
+                      const curl = axiosToCurl({
+                        method,
+                        url: resolvedUrl,
+                        headers: resolvedHeaders,
+                        body: resolvedBody
+                      })
                       onRunInTerminal(curl)
                     }}
                     title="Execute request directly in a Terminal pane using system cURL"
@@ -566,9 +805,19 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                     <Terminal size={15} /> Run in Terminal
                   </button>
                 )}
-                <button type="button" className="studio-secondary" onClick={saveRequest}>
-                  <Save size={15} /> Save
+                <button type="button" className="studio-secondary" onClick={() => saveRequest(false)}>
+                  <Save size={15} /> {loadedSavedId ? 'Update' : 'Save'}
                 </button>
+                {loadedSavedId && (
+                  <button
+                    type="button"
+                    className="studio-secondary"
+                    onClick={() => saveRequest(true)}
+                    title="Save as a separate request entry"
+                  >
+                    <Plus size={14} /> Save New
+                  </button>
+                )}
               </div>
             </div>
             <div className="api-request-line">
@@ -592,7 +841,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 type="url"
                 value={url}
                 onChange={(event) => setUrl(event.target.value)}
-                placeholder="http://localhost:3000/api/projects"
+                placeholder="http://localhost:3000/api/projects or {{BASE_URL}}/projects"
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') void send()
                 }}
@@ -614,14 +863,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                     alignItems: 'center',
                     gap: '6px'
                   }}
-                  onClick={() => {
-                    if (activeRequestRef.current) {
-                      window.api.cancelApiRequest(activeRequestRef.current)
-                      activeRequestRef.current = null
-                      setActiveId(null)
-                      setError('Request canceled by user.')
-                    }
-                  }}
+                  onClick={cancelActiveRequest}
                   title="Abort in-flight request"
                 >
                   <X size={16} />
@@ -638,6 +880,187 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 </button>
               )}
             </div>
+
+            {showParamsPanel && (
+              <div
+                style={{
+                  marginTop: '10px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid rgba(117, 157, 255, 0.25)',
+                  backgroundColor: 'rgba(14, 22, 36, 0.7)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: '#a5b4fc' }}>
+                    Query Parameters (synced with URL)
+                  </span>
+                  <button
+                    type="button"
+                    className="studio-secondary"
+                    style={{ minHeight: '26px', padding: '0 8px', fontSize: '11px' }}
+                    onClick={() => {
+                      const nextRows = [...queryRows, { id: `qp-${Date.now()}`, key: 'param', value: '' }]
+                      setUrl(buildUrlWithQueryRows(url || 'http://localhost:3000/', nextRows))
+                    }}
+                  >
+                    <Plus size={12} /> Add Param
+                  </button>
+                </div>
+                {queryRows.length === 0 ? (
+                  <span style={{ fontSize: '11.5px', color: '#8892b0' }}>
+                    No query parameters on this URL yet.
+                  </span>
+                ) : (
+                  queryRows.map((row, idx) => (
+                    <div key={row.id} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <input
+                        type="text"
+                        value={row.key}
+                        placeholder="key"
+                        aria-label={`Query parameter ${idx + 1} key`}
+                        onChange={(e) => {
+                          const next = queryRows.map((r, i) =>
+                            i === idx ? { ...r, key: e.target.value } : r
+                          )
+                          setUrl(buildUrlWithQueryRows(url, next))
+                        }}
+                        style={{ flex: 1, padding: '5px 8px', fontSize: '12px' }}
+                      />
+                      <input
+                        type="text"
+                        value={row.value}
+                        placeholder="value"
+                        aria-label={`Query parameter ${idx + 1} value`}
+                        onChange={(e) => {
+                          const next = queryRows.map((r, i) =>
+                            i === idx ? { ...r, value: e.target.value } : r
+                          )
+                          setUrl(buildUrlWithQueryRows(url, next))
+                        }}
+                        style={{ flex: 2, padding: '5px 8px', fontSize: '12px' }}
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove parameter ${row.key}`}
+                        onClick={() => {
+                          const next = queryRows.filter((_, i) => i !== idx)
+                          setUrl(buildUrlWithQueryRows(url, next))
+                        }}
+                        style={{
+                          padding: '5px 7px',
+                          background: 'rgba(239, 68, 68, 0.12)',
+                          border: '1px solid rgba(239, 68, 68, 0.3)',
+                          color: '#fca5a5'
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {showEnvPanel && (
+              <div
+                style={{
+                  marginTop: '10px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid rgba(74, 222, 128, 0.25)',
+                  backgroundColor: 'rgba(14, 22, 36, 0.7)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: '#86efac' }}>
+                    Environment Variables (use {'{{KEY}}'} in URL, headers, or body)
+                  </span>
+                  <button
+                    type="button"
+                    className="studio-secondary"
+                    style={{ minHeight: '26px', padding: '0 8px', fontSize: '11px' }}
+                    onClick={() =>
+                      persistEnvVars([
+                        ...envVars,
+                        { id: crypto.randomUUID(), key: '', value: '', enabled: true }
+                      ])
+                    }
+                  >
+                    <Plus size={12} /> Add Variable
+                  </button>
+                </div>
+                {envVars.length === 0 ? (
+                  <span style={{ fontSize: '11.5px', color: '#8892b0' }}>
+                    Add variables like <code>BASE_URL</code> or <code>TOKEN</code> so saved
+                    templates stay secret-free.
+                  </span>
+                ) : (
+                  envVars.map((item) => (
+                    <div key={item.id} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={item.enabled}
+                        aria-label={`Enable ${item.key || 'variable'}`}
+                        onChange={(e) =>
+                          persistEnvVars(
+                            envVars.map((v) =>
+                              v.id === item.id ? { ...v, enabled: e.target.checked } : v
+                            )
+                          )
+                        }
+                      />
+                      <input
+                        type="text"
+                        value={item.key}
+                        placeholder="VARIABLE_NAME"
+                        onChange={(e) =>
+                          persistEnvVars(
+                            envVars.map((v) =>
+                              v.id === item.id ? { ...v, key: e.target.value } : v
+                            )
+                          )
+                        }
+                        style={{ flex: 1, padding: '5px 8px', fontSize: '12px' }}
+                      />
+                      <input
+                        type="password"
+                        value={item.value}
+                        placeholder="Value"
+                        onChange={(e) =>
+                          persistEnvVars(
+                            envVars.map((v) =>
+                              v.id === item.id ? { ...v, value: e.target.value } : v
+                            )
+                          )
+                        }
+                        style={{ flex: 2, padding: '5px 8px', fontSize: '12px' }}
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove variable ${item.key}`}
+                        onClick={() => persistEnvVars(envVars.filter((v) => v.id !== item.id))}
+                        style={{
+                          padding: '5px 7px',
+                          background: 'rgba(239, 68, 68, 0.12)',
+                          border: '1px solid rgba(239, 68, 68, 0.3)',
+                          color: '#fca5a5'
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
             <div className="api-form-grid">
               <div>
                 <div
@@ -665,9 +1088,9 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                       }}
                       onClick={() => {
                         setHeaders((prev) => {
-                          const h = prev.trim()
-                          const add = 'Content-Type: application/json\nAccept: application/json'
-                          return h ? `${h}\n${add}` : add
+                          let next = appendMissingHeader(prev, 'Content-Type', 'application/json')
+                          next = appendMissingHeader(next, 'Accept', 'application/json')
+                          return next
                         })
                       }}
                     >
@@ -685,11 +1108,9 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                         cursor: 'pointer'
                       }}
                       onClick={() => {
-                        setHeaders((prev) => {
-                          const h = prev.trim()
-                          const add = 'Authorization: Bearer <TOKEN>'
-                          return h ? `${h}\n${add}` : add
-                        })
+                        setHeaders((prev) =>
+                          appendMissingHeader(prev, 'Authorization', 'Bearer {{TOKEN}}')
+                        )
                       }}
                     >
                       + Bearer
@@ -705,9 +1126,34 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 />
               </div>
               <div>
-                <label htmlFor="api-body">
-                  Body <small>Raw text or JSON</small>
-                </label>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: '6px'
+                  }}
+                >
+                  <label htmlFor="api-body" style={{ margin: 0 }}>
+                    Body <small>Raw text or JSON</small>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={method === 'GET' || method === 'HEAD' || !body.trim()}
+                    onClick={formatJsonBody}
+                    style={{
+                      fontSize: '11px',
+                      padding: '2px 8px',
+                      background: 'rgba(255,255,255,0.06)',
+                      border: '1px solid rgba(255,255,255,0.1)',
+                      borderRadius: '4px',
+                      color: '#8baeff',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Format JSON
+                  </button>
+                </div>
                 <textarea
                   id="api-body"
                   value={body}
@@ -718,10 +1164,34 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 />
               </div>
             </div>
-            <div className="api-request-footer">
-              <span>30-second timeout · 2 MB request · 5 MB response</span>
+            <div className="api-request-footer" style={{ flexWrap: 'wrap', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                  Timeout
+                  <select
+                    aria-label="Request timeout"
+                    value={timeoutMs}
+                    onChange={(e) => setTimeoutMs(Number(e.target.value))}
+                    style={{ padding: '2px 6px', fontSize: '12px' }}
+                  >
+                    <option value={10_000}>10s</option>
+                    <option value={30_000}>30s</option>
+                    <option value={60_000}>60s</option>
+                    <option value={120_000}>120s</option>
+                  </select>
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={followRedirects}
+                    onChange={(e) => setFollowRedirects(e.target.checked)}
+                  />
+                  Follow redirects
+                </label>
+                <span>2 MB request · 5 MB response</span>
+              </div>
               {activeId && (
-                <button type="button" onClick={() => window.api.cancelApiRequest(activeId)}>
+                <button type="button" onClick={cancelActiveRequest}>
                   <X size={14} /> Cancel request
                 </button>
               )}
@@ -746,6 +1216,11 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                   <span style={{ color: getStatusColor(response.status), fontWeight: 600 }}>
                     {response.status} {response.statusText}
                   </span>
+                  {response.redirectChain && response.redirectChain.length > 0 && (
+                    <span title={response.redirectChain.map((h) => `${h.status} ${h.url}`).join(' -> ')}>
+                      {response.redirectChain.map((h) => h.status).join(' → ')} → {response.status}
+                    </span>
+                  )}
                   <span>
                     <Clock3 size={13} /> {response.durationMs} ms
                   </span>
@@ -758,8 +1233,9 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                 {[301, 302, 303, 307, 308].includes(response.status) &&
                   response.headers.location && (
                     <div className="studio-feedback" role="status">
-                      Redirect not followed. Review the Location header before sending a new
-                      request.
+                      {followRedirects
+                        ? 'Redirect not followed (non-HTTP or invalid Location). Review the Location header.'
+                        : `Redirect (${response.status}) to ${response.headers.location} — auto-follow is disabled.`}
                     </div>
                   )}
                 {response.status === 403 &&
@@ -795,14 +1271,15 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                             cursor: 'pointer'
                           }}
                           onClick={() => {
-                            let parsedHeaders = {}
-                            try {
-                              parsedHeaders = parseHeaders(headers)
-                            } catch {
-                              // ignore
-                            }
+                            const { resolvedUrl, resolvedHeaders, resolvedBody } =
+                              getInterpolatedRequest()
                             onRunInTerminal(
-                              axiosToCurl({ method, url: url.trim(), headers: parsedHeaders, body })
+                              axiosToCurl({
+                                method,
+                                url: resolvedUrl || url.trim(),
+                                headers: resolvedHeaders,
+                                body: resolvedBody
+                              })
                             )
                           }}
                         >
@@ -811,7 +1288,10 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                       )}
                     </div>
                   )}
-                <div className="api-response-tabs" style={{ flexWrap: 'wrap', gap: '4px' }}>
+                <div
+                  className="api-response-tabs"
+                  style={{ flexWrap: 'wrap', gap: '4px', alignItems: 'center' }}
+                >
                   <button
                     type="button"
                     aria-pressed={responseTab === 'body'}
@@ -855,6 +1335,42 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                   >
                     Fetch
                   </button>
+                  {responseTab === 'body' && (
+                    <button
+                      type="button"
+                      onClick={() => setRawView((v) => !v)}
+                      title="Toggle formatted vs raw response body"
+                    >
+                      {rawView ? 'Pretty' : 'Raw'}
+                    </button>
+                  )}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      marginLeft: 'auto',
+                      marginRight: '4px'
+                    }}
+                  >
+                    <Search size={12} color="#8892b0" />
+                    <input
+                      type="text"
+                      value={responseSearch}
+                      onChange={(e) => setResponseSearch(e.target.value)}
+                      placeholder="Filter lines..."
+                      aria-label="Filter response lines"
+                      style={{ width: '130px', padding: '3px 7px', fontSize: '11.5px' }}
+                    />
+                    {searchMatches && (
+                      <span style={{ fontSize: '11px', color: '#a5b4fc' }}>
+                        {searchMatches.count}
+                      </span>
+                    )}
+                  </div>
+                  <button type="button" onClick={downloadResponse} title="Download response">
+                    <Download size={13} /> Save
+                  </button>
                   <button
                     type="button"
                     className="api-copy"
@@ -868,11 +1384,30 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
                     <Copy size={14} /> Copy
                   </button>
                 </div>
+                {responseTab === 'body' && response.binaryPreviewDataUrl && (
+                  <div
+                    style={{
+                      marginBottom: '10px',
+                      padding: '12px',
+                      borderRadius: '10px',
+                      backgroundColor: 'rgba(0, 0, 0, 0.3)',
+                      border: '1px solid rgba(255, 255, 255, 0.08)',
+                      display: 'flex',
+                      justifyContent: 'center'
+                    }}
+                  >
+                    <img
+                      src={response.binaryPreviewDataUrl}
+                      alt="API response binary preview"
+                      style={{ maxWidth: '100%', maxHeight: '320px', borderRadius: '6px' }}
+                    />
+                  </div>
+                )}
                 <pre
                   className="api-response-body"
                   style={{ maxHeight: '420px', overflowY: 'auto' }}
                 >
-                  {responseText || '(empty response)'}
+                  {displayedResponseText || '(empty response)'}
                 </pre>
                 {response.truncated && (
                   <p className="api-truncated">Response preview stopped at 5 MB.</p>
@@ -969,7 +1504,7 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <FileCode size={20} color="#818cf8" />
                 <h3 id="import-curl-title" style={{ margin: 0, fontSize: '16px', color: '#fff' }}>
-                  Import cURL or Axios Request
+                  Import cURL, Axios, or fetch Request
                 </h3>
               </div>
               <button
@@ -986,8 +1521,8 @@ export default function ApiWorkspace({ onRunInTerminal }: ApiWorkspaceProps = {}
               </button>
             </div>
             <p style={{ margin: 0, fontSize: '13px', color: '#94a3b8', lineHeight: 1.5 }}>
-              Paste your raw multiline cURL command (with headers, -b cookies, query parameters, or
-              body). Nexus will parse and convert it into a structured request and Axios code.
+              Paste a cURL command (including Chrome DevTools <code>$&apos;...&apos;</code>{' '}
+              quoting, <code>-G</code>, <code>-b</code> cookies) or an Axios / fetch JS snippet.
             </p>
             <textarea
               value={importCurlText}

@@ -100,7 +100,7 @@ code {
 /* Shield webviews from stealing clicks or dragging events when modals/menus are active */
 body.modal-open webview,
 body.dragging-active webview,
-.webview-inert,
+body.webview-inert webview,
 .webview-inert webview,
 webview.webview-inert {
   pointer-events: none !important;

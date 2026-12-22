@@ -22,8 +22,16 @@ import { initAgentRegistry } from './agent-registry'
 import { initAccountManager } from './account-manager'
 import { initFileManager } from './file-manager'
 import { initApiClient } from './api-client'
-import { startOAuthServer, stopOAuthServer } from './oauth-server'
 import { initDevToolsManager } from './dev-tools-manager'
+import {
+  MAIN_WINDOW,
+  getAppWindows,
+  initWindowManager,
+  isAppContents,
+  nextWindowId,
+  registerWindow,
+  savedWindowIds
+} from './window-manager'
 import { initUserDataStore } from './user-data-store'
 import {
   initClipboardManager,
@@ -76,11 +84,6 @@ export function handleEmergencyTeardown(source: string): void {
     emergencyCleanupSync()
   } catch (err) {
     console.error('[Lifecycle] emergencyCleanupSync failed:', err)
-  }
-  try {
-    stopOAuthServer()
-  } catch (err) {
-    console.error('[Lifecycle] stopOAuthServer failed:', err)
   }
   removeSingletonLocksSync()
 }
@@ -383,6 +386,13 @@ function setupApplicationMenu(): void {
     {
       label: 'Window',
       submenu: [
+        {
+          label: 'New Window',
+          accelerator: 'CommandOrControl+Shift+N',
+          click: (): void => {
+            createWindow(nextWindowId())
+          }
+        },
         { role: 'minimize' as const },
         { role: 'zoom' as const },
         ...(isMac
@@ -465,6 +475,16 @@ function setupSession(ses: Electron.Session): void {
   if (configuredSessions.has(ses)) return
   configuredSessions.add(ses)
   ses.setUserAgent(CHROME_USER_AGENT)
+  // Electron grants every permission by default. Only the app's own window gets
+  // camera, microphone, location, clipboard reads and the like; websites do not.
+  const allowed = (contents: Electron.WebContents | null, permission: string): boolean =>
+    isAppContents(contents) ||
+    permission === 'clipboard-sanitized-write' ||
+    permission === 'fullscreen'
+  ses.setPermissionRequestHandler((contents, permission, callback) =>
+    callback(allowed(contents, permission))
+  )
+  ses.setPermissionCheckHandler((contents, permission) => allowed(contents, permission))
   try {
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = { ...details.requestHeaders }
@@ -512,7 +532,8 @@ function isAllowedAuthPopupUrl(rawUrl: string): boolean {
   }
 }
 
-function createWindow(): BrowserWindow {
+function createWindow(windowId: string = MAIN_WINDOW): BrowserWindow {
+  const isMain = windowId === MAIN_WINDOW
   // Create the browser window.
   const mainWindow = new BrowserWindow({
     title: 'Nexus',
@@ -530,12 +551,14 @@ function createWindow(): BrowserWindow {
     ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
+      sandbox: true,
       webviewTag: true,
-      backgroundThrottling: false
+      backgroundThrottling: false,
+      additionalArguments: [`--nexus-window=${windowId}`]
     }
   })
-  mainWindowRef = mainWindow
+  if (isMain) mainWindowRef = mainWindow
+  registerWindow(windowId, mainWindow, () => terminalShutdownStarted)
 
   let hasShown = false
   const showSafely = (): void => {
@@ -565,7 +588,7 @@ function createWindow(): BrowserWindow {
 
   // Herdr-Style Background Persistence: closing the window detaches/hides instead of killing agents
   mainWindow.on('close', (event) => {
-    if (!terminalShutdownStarted) {
+    if (isMain && !terminalShutdownStarted) {
       event.preventDefault()
       mainWindow.hide()
     }
@@ -573,6 +596,7 @@ function createWindow(): BrowserWindow {
 
   mainWindow.once('closed', () => {
     clearTimeout(fallbackTimer)
+    if (!isMain) return
     mainWindowRef = null
     void cleanupAllPty()
   })
@@ -647,8 +671,6 @@ function createWindow(): BrowserWindow {
 app.whenReady().then(() => {
   if (!hasSingleInstanceLock) return
   nativeTheme.themeSource = 'dark'
-  // Start local loopback OAuth server for Google SSO / external redirects
-  void startOAuthServer(() => mainWindowRef)
   // Setup macOS Application Menu with standard Edit roles (undo, redo, cut, copy, paste, selectAll)
   setupApplicationMenu()
   setupSystemTray()
@@ -780,9 +802,9 @@ app.whenReady().then(() => {
         const img = raw.readImage()
         if (img && !img.isEmpty()) {
           const imageDir = join(app.getPath('temp'), 'nexus-clipboard-images')
-          fs.mkdirSync(imageDir, { recursive: true })
+          fs.mkdirSync(imageDir, { recursive: true, mode: 0o700 })
           const filePath = join(imageDir, `clipboard_${Date.now()}.png`)
-          fs.writeFileSync(filePath, img.toPNG())
+          fs.writeFileSync(filePath, img.toPNG(), { mode: 0o600 })
           return filePath
         }
       }
@@ -799,9 +821,9 @@ app.whenReady().then(() => {
               const buffer = Buffer.from(arrayBuffer)
               if (buffer.length > 0) {
                 const imageDir = join(app.getPath('temp'), 'nexus-clipboard-images')
-                fs.mkdirSync(imageDir, { recursive: true })
+                fs.mkdirSync(imageDir, { recursive: true, mode: 0o700 })
                 const filePath = join(imageDir, `clipboard_${Date.now()}.png`)
-                fs.writeFileSync(filePath, buffer)
+                fs.writeFileSync(filePath, buffer, { mode: 0o600 })
                 return filePath
               }
             }
@@ -816,11 +838,11 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('save-clipboard-image-buffer', (_e, buffer: Uint8Array) => {
     try {
-      if (buffer && buffer.length > 0) {
+      if (buffer && buffer.length > 0 && buffer.length <= 25 * 1024 * 1024) {
         const imageDir = join(app.getPath('temp'), 'nexus-clipboard-images')
-        fs.mkdirSync(imageDir, { recursive: true })
+        fs.mkdirSync(imageDir, { recursive: true, mode: 0o700 })
         const filePath = join(imageDir, `pasted_${Date.now()}.png`)
-        fs.writeFileSync(filePath, Buffer.from(buffer))
+        fs.writeFileSync(filePath, Buffer.from(buffer), { mode: 0o600 })
         return filePath
       }
       return null
@@ -847,15 +869,11 @@ app.whenReady().then(() => {
     const now = Date.now()
     if (now - lastResumeTimestamp < 2500) return
     lastResumeTimestamp = now
-    if (mainWindowRef && !mainWindowRef.isDestroyed()) {
-      mainWindowRef.webContents.send('system-resume')
-    }
+    for (const window of getAppWindows()) window.webContents.send('system-resume')
   }
   const notifySuspend = (): void => {
     pauseClipboardPolling()
-    if (mainWindowRef && !mainWindowRef.isDestroyed()) {
-      mainWindowRef.webContents.send('system-suspend')
-    }
+    for (const window of getAppWindows()) window.webContents.send('system-suspend')
   }
   powerMonitor.on('resume', notifyResume)
   powerMonitor.on('unlock-screen', notifyResume)
@@ -866,7 +884,7 @@ app.whenReady().then(() => {
   // Native desktop notifications for blocked / completed agents
   ipcMain.handle(
     'send-desktop-notification',
-    (_e, { title, body, paneId }: { title: string; body: string; paneId?: string }) => {
+    (event, { title, body, paneId }: { title: string; body: string; paneId?: string }) => {
       if (Notification.isSupported()) {
         const notif = new Notification({
           title: title || 'Nexus Workspace',
@@ -875,11 +893,13 @@ app.whenReady().then(() => {
         })
         if (paneId) {
           notif.on('click', () => {
-            if (!mainWindowRef || mainWindowRef.isDestroyed()) return
-            if (mainWindowRef.isMinimized()) mainWindowRef.restore()
-            mainWindowRef.show()
-            mainWindowRef.focus()
-            mainWindowRef.webContents.send('notification-focus-terminal', paneId)
+            // The window that raised the notification is the one holding the pane.
+            const window = BrowserWindow.fromWebContents(event.sender)
+            if (!window || window.isDestroyed()) return
+            if (window.isMinimized()) window.restore()
+            window.show()
+            window.focus()
+            window.webContents.send('notification-focus-terminal', paneId)
           })
         }
         notif.show()
@@ -898,6 +918,10 @@ app.whenReady().then(() => {
   initApiClient()
   initDevToolsManager()
   initClipboardManager()
+  initWindowManager((windowId) => {
+    createWindow(windowId)
+  })
+  for (const windowId of savedWindowIds()) createWindow(windowId)
 
   // Graceful App Restart & Clean Quit IPC handlers
   ipcMain.handle('app-restart', () => {
@@ -952,11 +976,6 @@ app.on('before-quit', (event) => {
     new Promise<void>((resolve) => setTimeout(resolve, 450))
   ]).finally(() => {
     clearTimeout(fallback)
-    try {
-      stopOAuthServer()
-    } catch {
-      // ignore
-    }
     removeSingletonLocksSync()
     app.exit(0)
   })

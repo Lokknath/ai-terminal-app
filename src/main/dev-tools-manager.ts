@@ -1,12 +1,13 @@
 import { ipcMain } from 'electron'
-import { exec, execFile } from 'child_process'
+import { execFile } from 'child_process'
 import { promisify } from 'util'
 import path from 'path'
 import os from 'os'
 import fs from 'fs'
 
-const execPromise = promisify(exec)
 const execFilePromise = promisify(execFile)
+const gitInfoCache = new Map<string, { at: number; promise: Promise<GitBranchInfo> }>()
+const GIT_CACHE_TTL_MS = 1500
 
 export interface ListeningPort {
   port: number
@@ -164,39 +165,64 @@ export function initDevToolsManager(): void {
 
   // ─── Git Branch & Workspace Info ────────────────
   ipcMain.handle('get-git-info', async (_event, cwd: string): Promise<GitBranchInfo> => {
-    try {
-      const resolved = resolvePath(cwd)
-      if (!fs.existsSync(resolved)) {
-        return { isGit: false }
-      }
-
-      const branchRes = await execPromise('git rev-parse --abbrev-ref HEAD', {
-        cwd: resolved,
-        timeout: 2000
-      }).catch(() => null)
-
-      if (!branchRes || !branchRes.stdout.trim()) {
-        return { isGit: false }
-      }
-
-      const branch = branchRes.stdout.trim()
-
-      const statusRes = await execPromise('git status -s', {
-        cwd: resolved,
-        timeout: 2000
-      }).catch(() => ({ stdout: '' }))
-
-      const statusLines = statusRes.stdout.trim().split('\n').filter(Boolean)
-      const dirty = statusLines.length > 0
-
-      return {
-        isGit: true,
-        branch,
-        dirty,
-        modifiedCount: statusLines.length
-      }
-    } catch {
-      return { isGit: false }
+    const resolved = resolvePath(cwd)
+    const now = Date.now()
+    const cached = gitInfoCache.get(resolved)
+    if (cached && now - cached.at < GIT_CACHE_TTL_MS) {
+      return cached.promise
     }
+
+    const promise = (async (): Promise<GitBranchInfo> => {
+      try {
+        if (!fs.existsSync(resolved)) {
+          return { isGit: false }
+        }
+
+        // Single git invocation without spawning a shell
+        const { stdout } = await execFilePromise(
+          'git',
+          ['-c', 'core.fsmonitor=false', 'status', '--porcelain=v2', '--branch'],
+          { cwd: resolved, timeout: 2500 }
+        )
+
+        let branch = ''
+        let modifiedCount = 0
+        for (const line of stdout.split(/\r?\n/)) {
+          if (line.startsWith('# branch.head ')) {
+            branch = line.slice('# branch.head '.length).trim()
+          } else if (line && !line.startsWith('#')) {
+            modifiedCount++
+          }
+        }
+
+        if (!branch) {
+          return { isGit: false }
+        }
+        if (branch === '(detached)') {
+          const headRes = await execFilePromise('git', ['rev-parse', '--short', 'HEAD'], {
+            cwd: resolved,
+            timeout: 1500
+          }).catch(() => null)
+          branch = headRes?.stdout.trim() || 'HEAD'
+        }
+
+        return {
+          isGit: true,
+          branch,
+          dirty: modifiedCount > 0,
+          modifiedCount
+        }
+      } catch {
+        return { isGit: false }
+      }
+    })()
+
+    gitInfoCache.set(resolved, { at: now, promise })
+    if (gitInfoCache.size > 50) {
+      for (const [k, v] of gitInfoCache.entries()) {
+        if (now - v.at >= GIT_CACHE_TTL_MS) gitInfoCache.delete(k)
+      }
+    }
+    return promise
   })
 }

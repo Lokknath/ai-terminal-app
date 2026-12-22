@@ -1,4 +1,4 @@
-import { ElectronAPI } from '@electron-toolkit/preload'
+import type { ElectronBridge } from './index'
 
 export interface AccountUsage {
   usedTokens?: number
@@ -94,6 +94,13 @@ export interface ApiRequestInput {
   url: string
   headers: Record<string, string>
   body?: string
+  timeoutMs?: number
+  followRedirects?: boolean
+}
+
+export interface ApiRedirectHop {
+  status: number
+  url: string
 }
 
 export interface ApiResponseOutput {
@@ -105,6 +112,8 @@ export interface ApiResponseOutput {
   durationMs: number
   sizeBytes: number
   truncated: boolean
+  binaryPreviewDataUrl?: string
+  redirectChain?: ApiRedirectHop[]
 }
 
 export interface ListeningPort {
@@ -123,8 +132,13 @@ export interface GitBranchInfo {
 
 declare global {
   interface Window {
-    electron: ElectronAPI
+    electron: ElectronBridge
     api: {
+      windowId: string
+      movePaneToWindow: (pane: unknown, target: 'new' | 'main') => Promise<boolean>
+      takeWindowPanes: () => Promise<unknown[]>
+      onPanesAvailable: (cb: () => void) => () => void
+      onAccountsChanged: (cb: () => void) => () => void
       detectCLIAgents: () => Promise<
         { cmd: string; name: string; providerId: string; path: string }[]
       >
@@ -181,6 +195,8 @@ declare global {
         notes?: { id: string; title: string; content: string; updatedAt: number }[]
         apiSaved?: { id: string; name: string; method: string; url: string; headers: string; body: string }[]
         apiHistory?: { id: string; method: string; url: string; status: number; durationMs: number; at: number }[]
+        apiEnv?: { id: string; key: string; value: string; enabled: boolean }[]
+        apiLocked?: boolean
         keepAwake?: boolean
         stopwatch?: { running: boolean; accumulatedMs: number; startTime: number | null }
         terminalFontSize?: number
@@ -191,13 +207,14 @@ declare global {
         notes?: { id: string; title: string; content: string; updatedAt: number }[]
         apiSaved?: { id: string; name: string; method: string; url: string; headers: string; body: string }[]
         apiHistory?: { id: string; method: string; url: string; status: number; durationMs: number; at: number }[]
+        apiEnv?: { id: string; key: string; value: string; enabled: boolean }[]
+        apiLocked?: boolean
         keepAwake?: boolean
         stopwatch?: { running: boolean; accumulatedMs: number; startTime: number | null }
         terminalFontSize?: number
         swarmHistory?: string[]
       }) => Promise<Record<string, unknown>>
       getUserDataInfo: () => Promise<{ userDataPath: string }>
-      getOAuthLoopbackUrl: (providerId?: string, accountId?: string) => Promise<string>
       saveGoogleSSOCredentials: (accountId: string, email: string) => Promise<boolean>
       openGoogleLoginWindow: (
         partition: string,

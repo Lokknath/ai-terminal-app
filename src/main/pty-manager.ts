@@ -4,6 +4,7 @@ import os from 'os'
 import path from 'path'
 import fs from 'fs'
 import { execFile, exec, execFileSync, execSync } from 'child_process'
+import { isBlockedEnvKey } from './security'
 
 interface ManagedPty {
   process: pty.IPty
@@ -29,7 +30,9 @@ function resolvePath(value?: string): string {
 function resolveEnv(customEnv?: Record<string, string>): Record<string, string> {
   const resolved: Record<string, string> = {}
   for (const [key, value] of Object.entries(customEnv || {})) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== 'string') continue
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== 'string' || isBlockedEnvKey(key)) continue
+    // eslint-disable-next-line no-control-regex
+    if (/[\x00\r\n]/.test(value) && /(_DIR|_HOME)$/.test(key)) continue
     resolved[key] = value === '~' || value.startsWith('~/') ? resolvePath(value) : value
   }
   return resolved
@@ -89,8 +92,18 @@ export function linkSharedProviderAssets(
       safeSymlinkOrCopy(src, dst, true)
     }
 
-    // Configuration and prompt files to share across Claude subscriptions
-    const sharedFiles = ['mcp.json', '.mcp.json', 'CLAUDE.md']
+    // MCP config can hold tokens, so it is per account. Drop links made by older versions.
+    for (const file of ['mcp.json', '.mcp.json']) {
+      const dst = path.join(resolvedTarget, file)
+      try {
+        if (fs.readlinkSync(dst) === path.join(baseDir, file)) fs.unlinkSync(dst)
+      } catch {
+        /* not a link */
+      }
+    }
+
+    // Prompt files to share across Claude subscriptions
+    const sharedFiles = ['CLAUDE.md']
     for (const file of sharedFiles) {
       const src = path.join(baseDir, file)
       const dst = path.join(resolvedTarget, file)
@@ -114,7 +127,7 @@ export function linkSharedProviderAssets(
     const baseDir = path.join(home, '.codex')
     if (!fs.existsSync(baseDir) || resolvedTarget === path.resolve(baseDir)) return
 
-    const sharedDirs = ['skills', 'plugins', 'rules', 'memories']
+    const sharedDirs = ['skills', 'plugins', 'rules']
     for (const dir of sharedDirs) {
       const src = path.join(baseDir, dir)
       const dst = path.join(resolvedTarget, dir)
@@ -154,6 +167,49 @@ export function linkSharedProviderAssets(
 }
 
 const NEXUS_SHIM_MARKER = '# NEXUS_ISOLATED_AGY_SHIM'
+
+const INHERITED_AGENT_ENV_PREFIXES = [
+  'ANTIGRAVITY_',
+  'JETSKI_',
+  'AGY_',
+  'GEMINI_',
+  'CLAUDE_CODE_',
+  'ANTHROPIC_',
+  'CODEX_',
+  'OPENAI_'
+]
+
+const INHERITED_AGENT_ENV_EXACT = new Set([
+  'GOOGLE_API_KEY',
+  'GOOGLE_ACCOUNT',
+  'AUTH_MODE_GEMINI_API_KEY',
+  'CLOUDSDK_CORE_ACCOUNT',
+  'CLOUDSDK_CONFIG',
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDECODE',
+  'CODEX_HOME',
+  'ZDOTDIR',
+  'USER_ZDOTDIR',
+  'NEXUS_AGY_BIN_DIR',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME'
+])
+
+export function buildSanitizedBaseEnv(baseEnv: NodeJS.ProcessEnv): Record<string, string> {
+  const sanitized: Record<string, string> = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value !== 'string') continue
+    if (
+      INHERITED_AGENT_ENV_EXACT.has(key) ||
+      INHERITED_AGENT_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      continue
+    }
+    sanitized[key] = value
+  }
+  return sanitized
+}
 
 function isNexusAgyShim(filePath: string): boolean {
   try {
@@ -206,7 +262,13 @@ function setupZshShimWrapper(profileRoot: string, shimBinDir: string): string | 
     const files: Array<{ name: string; extra?: string }> = [
       { name: '.zshenv' },
       { name: '.zprofile' },
-      { name: '.zshrc', extra: 'hash -r 2>/dev/null || true\n' },
+      {
+        name: '.zshrc',
+        extra:
+          'unalias agy 2>/dev/null || true\n' +
+          'unfunction agy 2>/dev/null || true\n' +
+          'hash -r 2>/dev/null || true\n'
+      },
       { name: '.zlogin' }
     ]
     for (const { name, extra } of files) {
@@ -219,6 +281,24 @@ function setupZshShimWrapper(profileRoot: string, shimBinDir: string): string | 
       fs.writeFileSync(target, content, { encoding: 'utf-8', mode: 0o644 })
     }
     return zdotDir
+  } catch {
+    return null
+  }
+}
+
+function setupBashShimWrapper(profileRoot: string, shimBinDir: string): string | null {
+  try {
+    const bashEnvFile = path.join(profileRoot, '.nexus-bashenv')
+    const content =
+      `# Nexus BASH_ENV wrapper for isolated CLI PATH precedence (${shimBinDir})\n` +
+      'if [ -n "${NEXUS_AGY_BIN_DIR:-}" ]; then\n' +
+      '  export PATH="${NEXUS_AGY_BIN_DIR}:$PATH"\n' +
+      'fi\n' +
+      'unalias agy 2>/dev/null || true\n' +
+      'unset -f agy 2>/dev/null || true\n' +
+      'hash -r 2>/dev/null || true\n'
+    fs.writeFileSync(bashEnvFile, content, { encoding: 'utf-8', mode: 0o644 })
+    return bashEnvFile
   } catch {
     return null
   }
@@ -240,7 +320,13 @@ function setupIsolatedAgyEnvironment(
             : path.dirname(resolvedRoot)
         : resolvedRoot
     const realHome = os.homedir()
-    if (path.resolve(profileRoot) === path.resolve(realHome)) return null
+    const resolvedProfile = path.resolve(profileRoot)
+    if (
+      resolvedProfile === path.resolve(realHome) ||
+      resolvedProfile === path.resolve(path.join(realHome, '.gemini'))
+    ) {
+      return null
+    }
 
     fs.mkdirSync(profileRoot, { recursive: true })
 
@@ -279,9 +365,19 @@ function setupIsolatedAgyEnvironment(
       }
     }
 
-    const isolatedCliDir = path.join(profileRoot, '.gemini', 'antigravity-cli')
+    const isolatedGeminiDir = path.join(profileRoot, '.gemini')
+    const isolatedCliDir = path.join(isolatedGeminiDir, 'antigravity-cli')
     fs.mkdirSync(isolatedCliDir, { recursive: true })
     linkSharedProviderAssets('gemini', isolatedCliDir)
+
+    const isolatedStateDir = path.join(profileRoot, '.isolated-state')
+    const isolatedCacheDir = path.join(isolatedStateDir, 'cache')
+    const isolatedDataDir = path.join(isolatedStateDir, 'data')
+    const isolatedXdgStateDir = path.join(isolatedStateDir, 'state')
+    const isolatedGcloudDir = path.join(isolatedStateDir, 'gcloud')
+    for (const dir of [isolatedCacheDir, isolatedDataDir, isolatedXdgStateDir, isolatedGcloudDir]) {
+      fs.mkdirSync(dir, { recursive: true })
+    }
 
     const settingsPath = path.join(isolatedCliDir, 'settings.json')
     const baseSettingsPath = path.join(realHome, '.gemini', 'antigravity-cli', 'settings.json')
@@ -316,18 +412,60 @@ function setupIsolatedAgyEnvironment(
 
     const binDir = path.join(profileRoot, 'bin')
     fs.mkdirSync(binDir, { recursive: true })
+    const unsetSessionVars = [
+      'ANTIGRAVITY_AGENT',
+      'ANTIGRAVITY_LS_ADDRESS',
+      'ANTIGRAVITY_CSRF_TOKEN',
+      'ANTIGRAVITY_CONVERSATION_ID',
+      'ANTIGRAVITY_TRAJECTORY_ID',
+      'ANTIGRAVITY_SOURCE_METADATA',
+      'ANTIGRAVITY_AGENTAPI_EXE',
+      'ANTIGRAVITY_PROJECT_ID',
+      'ANTIGRAVITY_LS_VERSION'
+    ]
+    if (!customEnv.GEMINI_API_KEY) {
+      unsetSessionVars.push('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AUTH_MODE_GEMINI_API_KEY')
+    }
+
     if (process.platform === 'win32') {
       const shimPath = path.join(binDir, 'agy.cmd')
+      const clearLines = unsetSessionVars.map((v) => `set "${v}="`).join('\r\n')
       fs.writeFileSync(
         shimPath,
-        `@echo off\r\nREM ${NEXUS_SHIM_MARKER}\r\nset "HOME=${profileRoot}"\r\nset "USERPROFILE=${profileRoot}"\r\nset "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"\r\n"${realAgy}" %*\r\n`,
+        `@echo off\r\nREM ${NEXUS_SHIM_MARKER}\r\n${clearLines}\r\n` +
+          `set "HOME=${profileRoot}"\r\n` +
+          `set "USERPROFILE=${profileRoot}"\r\n` +
+          `set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"\r\n` +
+          `set "ANTIGRAVITY_APP_DATA_DIR=${isolatedCliDir}"\r\n` +
+          `set "JETSKI_APP_DATA_DIR=${isolatedCliDir}"\r\n` +
+          `set "GEMINI_DIR=${isolatedGeminiDir}"\r\n` +
+          `set "GEMINI_CLI_DIR=${isolatedGeminiDir}"\r\n` +
+          `set "XDG_CACHE_HOME=${isolatedCacheDir}"\r\n` +
+          `set "XDG_DATA_HOME=${isolatedDataDir}"\r\n` +
+          `set "XDG_STATE_HOME=${isolatedXdgStateDir}"\r\n` +
+          `set "CLOUDSDK_CONFIG=${isolatedGcloudDir}"\r\n` +
+          `"${realAgy}" %*\r\n`,
         'utf-8'
       )
     } else {
       const shimPath = path.join(binDir, 'agy')
+      const unsetFlags = unsetSessionVars.map((v) => `-u ${v}`).join(' ')
+      const envAssignments = [
+        `HOME=${shellQuote(profileRoot)}`,
+        `USERPROFILE=${shellQuote(profileRoot)}`,
+        'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1',
+        `ANTIGRAVITY_APP_DATA_DIR=${shellQuote(isolatedCliDir)}`,
+        `JETSKI_APP_DATA_DIR=${shellQuote(isolatedCliDir)}`,
+        `GEMINI_DIR=${shellQuote(isolatedGeminiDir)}`,
+        `GEMINI_CLI_DIR=${shellQuote(isolatedGeminiDir)}`,
+        `XDG_CACHE_HOME=${shellQuote(isolatedCacheDir)}`,
+        `XDG_DATA_HOME=${shellQuote(isolatedDataDir)}`,
+        `XDG_STATE_HOME=${shellQuote(isolatedXdgStateDir)}`,
+        `CLOUDSDK_CONFIG=${shellQuote(isolatedGcloudDir)}`
+      ].join(' ')
       fs.writeFileSync(
         shimPath,
-        `#!/bin/sh\n${NEXUS_SHIM_MARKER}\nexec env HOME=${shellQuote(profileRoot)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 ${shellQuote(realAgy)} "$@"\n`,
+        `#!/bin/sh\n${NEXUS_SHIM_MARKER}\nexec env ${unsetFlags} ${envAssignments} ${shellQuote(realAgy)} "$@"\n`,
         { encoding: 'utf-8', mode: 0o755 }
       )
       fs.chmodSync(shimPath, 0o755)
@@ -501,16 +639,26 @@ function start(
       '/usr/local/bin'
     ]
     const baseSearchDirs = [...new Set([...extraPath, ...existingPath])]
-    const agyProfileRoot = custom.GEMINI_DIR || custom.ANTIGRAVITY_APP_DATA_DIR
+    const agyProfileRoot =
+      custom.GEMINI_DIR ||
+      custom.GEMINI_CLI_DIR ||
+      custom.ANTIGRAVITY_APP_DATA_DIR ||
+      custom.JETSKI_APP_DATA_DIR
     const isolatedAgy = agyProfileRoot
       ? setupIsolatedAgyEnvironment(agyProfileRoot, baseSearchDirs, custom)
       : null
     const agyShimBinDir = isolatedAgy?.binDir || null
+    const shellBaseName = path.basename(shell)
     const zshZdotDir =
-      isolatedAgy && path.basename(shell) === 'zsh'
+      isolatedAgy && shellBaseName === 'zsh'
         ? setupZshShimWrapper(isolatedAgy.profileRoot, isolatedAgy.binDir)
         : null
+    const bashEnvFile =
+      isolatedAgy && (shellBaseName === 'bash' || shellBaseName === 'sh')
+        ? setupBashShimWrapper(isolatedAgy.profileRoot, isolatedAgy.binDir)
+        : null
     const pathEntries = agyShimBinDir ? [agyShimBinDir, ...baseSearchDirs] : baseSearchDirs
+    const sanitizedBaseEnv = buildSanitizedBaseEnv(process.env)
 
     const shellArgs = process.platform === 'win32' ? [] : ['-l']
     const child = pty.spawn(shell, shellArgs, {
@@ -519,7 +667,7 @@ function start(
       rows: 30,
       cwd: directory,
       env: {
-        ...process.env,
+        ...sanitizedBaseEnv,
         USER: process.env.USER || os.userInfo().username,
         LOGNAME: process.env.LOGNAME || process.env.USER || os.userInfo().username,
         HOME: os.homedir(),
@@ -531,7 +679,8 @@ function start(
         NEXUS_PANE_ID: id,
         ...custom,
         ...(agyShimBinDir ? { NEXUS_AGY_BIN_DIR: agyShimBinDir } : {}),
-        ...(zshZdotDir ? { ZDOTDIR: zshZdotDir } : {})
+        ...(zshZdotDir ? { ZDOTDIR: zshZdotDir } : {}),
+        ...(bashEnvFile ? { BASH_ENV: bashEnvFile, ENV: bashEnvFile } : {})
       } as Record<string, string>
     })
     let markExited!: () => void

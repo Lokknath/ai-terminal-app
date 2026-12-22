@@ -111,17 +111,18 @@ html.macos .app-header {
   z-index: 20;
 }
 .header-center-controls {
-  position: absolute !important;
-  left: 50% !important;
-  top: 50% !important;
-  transform: translate(-50%, -50%) !important;
+  position: static !important;
+  transform: none !important;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0 8px;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
   pointer-events: auto;
   z-index: 10;
-  max-width: calc(100% - 440px);
+  overflow: hidden;
 }
 .header-actions {
   margin-left: auto;
@@ -138,6 +139,11 @@ html.macos .app-header {
   align-items: center;
   min-width: 0;
   gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.header-modes::-webkit-scrollbar {
+  display: none;
 }
 .brand-symbol {
   width: 29px;
@@ -2048,3 +2054,50 @@ html.macos .app-header {
   }
 }
 
+
+/* Label above count: four tabs do not fit side by side in the sidebar. */
+.sidebar-tabs button {
+  flex-direction: column;
+  padding-inline: 2px;
+}
+
+/* Icon only rather than a truncated "S..." on narrower windows. */
+@media (max-width: 1320px) {
+  .header-search-trigger .search-text,
+  .header-search-trigger .search-kbd {
+    display: none;
+  }
+}
+
+/* Keep all five modes visible: only the active one keeps its label when space is tight. */
+@media (max-width: 1320px) {
+  .mode-button:not(.is-active) span {
+    display: none;
+  }
+}
+
+.pane-menu-item,
+.pane-icon-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.pane-menu-item {
+  padding: 5px 8px;
+  color: #cbd5e1;
+  font-size: 11px;
+  text-align: left;
+}
+.pane-icon-button {
+  padding: 2px;
+  color: #888;
+}
+.pane-menu-item:hover,
+.pane-icon-button:hover {
+  color: #8baeff;
+  background: rgba(77, 166, 255, 0.1);
+}

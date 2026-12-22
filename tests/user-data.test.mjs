@@ -187,3 +187,75 @@ test('account-manager recovers corrupt ai-accounts.json, sanitizes imports, and 
     fs.rmSync(userDataDir, { recursive: true, force: true })
   }
 })
+
+test('get-cli-account-auth distinguishes unauthenticated jetski_state.pbtxt from authenticated agy profiles and detects emails', async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-agy-auth-'))
+  const loaded = await loadTsWithMocks('src/main/account-manager.ts', userDataDir)
+  try {
+    loaded.mod.initAccountManager()
+    const getCliAuth = loaded.ipcHandlers.get('get-cli-account-auth')
+
+    const profA = path.join(userDataDir, 'prof-a')
+    const profB = path.join(userDataDir, 'prof-b')
+    const cliA = path.join(profA, '.gemini', 'antigravity-cli')
+    const cliB = path.join(profB, '.gemini', 'antigravity-cli')
+    fs.mkdirSync(path.join(cliA, 'log'), { recursive: true })
+    fs.mkdirSync(path.join(cliB, 'log'), { recursive: true })
+
+    // Unauthenticated profile that only has jetski_state.pbtxt must NOT report logged in
+    fs.writeFileSync(path.join(cliA, 'jetski_state.pbtxt'), 'state', 'utf8')
+    const unauthed = await getCliAuth({}, {
+      id: 'gemini-a',
+      providerId: 'gemini',
+      name: 'Gemini A',
+      url: 'https://gemini.google.com',
+      partition: 'persist:account-a',
+      cliConfigDir: profA,
+      googleEmail: 'stale-web@example.com',
+      createdAt: 1
+    })
+    assert.equal(unauthed.loggedIn, false)
+
+    // Authenticated profiles with token files report their respective CLI log emails
+    fs.writeFileSync(path.join(cliA, 'antigravity-oauth-token'), 'tok-a', 'utf8')
+    fs.writeFileSync(
+      path.join(cliA, 'log', 'cli-20261128_190000.log'),
+      'I1128 19:00:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as first@example.com\n',
+      'utf8'
+    )
+    fs.writeFileSync(path.join(cliB, 'antigravity-oauth-token'), 'tok-b', 'utf8')
+    fs.writeFileSync(
+      path.join(cliB, 'log', 'cli-20261128_190500.log'),
+      'I1128 19:05:00.000 1 server_oauth.go:221] applyAuthResult: email=second@example.com, authMethod=consumer, quotaProject=\n',
+      'utf8'
+    )
+
+    const authA = await getCliAuth({}, {
+      id: 'gemini-a',
+      providerId: 'gemini',
+      name: 'Gemini A',
+      url: 'https://gemini.google.com',
+      partition: 'persist:account-a',
+      cliConfigDir: profA,
+      createdAt: 1
+    })
+    const authB = await getCliAuth({}, {
+      id: 'gemini-b',
+      providerId: 'gemini',
+      name: 'Gemini B',
+      url: 'https://gemini.google.com',
+      partition: 'persist:account-b',
+      cliConfigDir: profB,
+      createdAt: 1
+    })
+    assert.equal(authA.loggedIn, true)
+    assert.equal(authA.email, 'first@example.com')
+    assert.equal(authA.authMethod, 'agy-cli')
+    assert.equal(authB.loggedIn, true)
+    assert.equal(authB.email, 'second@example.com')
+    assert.equal(authB.authMethod, 'agy-cli')
+  } finally {
+    loaded.cleanup()
+    fs.rmSync(userDataDir, { recursive: true, force: true })
+  }
+})

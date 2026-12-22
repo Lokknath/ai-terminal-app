@@ -1,4 +1,4 @@
-import { app, ipcMain } from 'electron'
+import { app, ipcMain, safeStorage } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -27,6 +27,13 @@ export interface StoredApiHistoryItem {
   at: number
 }
 
+export interface StoredEnvVar {
+  id: string
+  key: string
+  value: string
+  enabled: boolean
+}
+
 export interface StoredStopwatch {
   running: boolean
   accumulatedMs: number
@@ -38,6 +45,9 @@ export interface UserAppData {
   notes?: StoredNote[]
   apiSaved?: StoredApiRequest[]
   apiHistory?: StoredApiHistoryItem[]
+  apiEnv?: StoredEnvVar[]
+  /** True when the OS keychain refused to open the stored API data. */
+  apiLocked?: boolean
   keepAwake?: boolean
   stopwatch?: StoredStopwatch
   terminalFontSize?: number
@@ -179,6 +189,49 @@ function sanitizeApiHistory(raw: unknown): StoredApiHistoryItem[] | undefined {
     }))
 }
 
+function sanitizeApiEnv(raw: unknown): StoredEnvVar[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  return raw
+    .filter(
+      (item): item is StoredEnvVar =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as StoredEnvVar).key === 'string' &&
+        typeof (item as StoredEnvVar).value === 'string'
+    )
+    .slice(0, 100)
+    .map((v, index) => ({
+      id: typeof v.id === 'string' ? v.id.slice(0, 120) : `env-${index}`,
+      key: v.key.slice(0, 200),
+      value: v.value.slice(0, 16_000),
+      enabled: v.enabled !== false
+    }))
+}
+
+type ApiSecrets = Pick<UserAppData, 'apiSaved' | 'apiHistory' | 'apiEnv'>
+type AppDataFile = Partial<UserAppData> & { apiSecrets?: string }
+
+const canEncrypt = (): boolean => Boolean(safeStorage?.isEncryptionAvailable?.())
+
+/** Null means the blob exists but cannot be opened right now. */
+function openApiSecrets(parsed: AppDataFile): ApiSecrets | null {
+  if (!parsed.apiSecrets) return parsed
+  try {
+    return JSON.parse(safeStorage.decryptString(Buffer.from(parsed.apiSecrets, 'base64')))
+  } catch {
+    return null
+  }
+}
+
+/** Saved requests, history and variables carry tokens: encrypt them for disk. */
+function sealAppData(data: UserAppData, lockedBlob?: string): AppDataFile {
+  const { apiSaved, apiHistory, apiEnv, apiLocked, ...rest } = data
+  if (apiLocked) return { ...rest, apiSecrets: lockedBlob }
+  if (!canEncrypt()) return { ...rest, apiSaved, apiHistory, apiEnv }
+  const json = JSON.stringify({ apiSaved, apiHistory, apiEnv })
+  return { ...rest, apiSecrets: safeStorage.encryptString(json).toString('base64') }
+}
+
 function sanitizeStopwatch(raw: unknown): StoredStopwatch | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const sw = raw as StoredStopwatch
@@ -191,15 +244,18 @@ function sanitizeStopwatch(raw: unknown): StoredStopwatch | undefined {
 }
 
 export function readUserAppData(filePath = getAppDataFile()): UserAppData {
-  const parsed = readJsonSafe<Partial<UserAppData>>(filePath, { backupOnCorrupt: true })
+  const parsed = readJsonSafe<AppDataFile>(filePath, { backupOnCorrupt: true })
   if (!parsed || typeof parsed !== 'object') {
     return { version: 1, updatedAt: 0 }
   }
+  const secrets = openApiSecrets(parsed)
   return {
     version: 1,
     notes: sanitizeNotes(parsed.notes),
-    apiSaved: sanitizeApiSaved(parsed.apiSaved),
-    apiHistory: sanitizeApiHistory(parsed.apiHistory),
+    apiSaved: sanitizeApiSaved(secrets?.apiSaved),
+    apiHistory: sanitizeApiHistory(secrets?.apiHistory),
+    apiEnv: sanitizeApiEnv(secrets?.apiEnv),
+    ...(secrets ? {} : { apiLocked: true }),
     keepAwake: typeof parsed.keepAwake === 'boolean' ? parsed.keepAwake : undefined,
     stopwatch: sanitizeStopwatch(parsed.stopwatch),
     terminalFontSize:
@@ -239,6 +295,10 @@ export function updateUserAppData(
       const sanitized = sanitizeApiHistory(patch.apiHistory)
       if (sanitized) next.apiHistory = sanitized
     }
+    if ('apiEnv' in patch) {
+      const sanitized = sanitizeApiEnv(patch.apiEnv)
+      if (sanitized) next.apiEnv = sanitized
+    }
     if (typeof patch.keepAwake === 'boolean') {
       next.keepAwake = patch.keepAwake
     }
@@ -259,7 +319,10 @@ export function updateUserAppData(
         .filter((s): s is string => typeof s === 'string')
         .slice(0, 50)
     }
-    writeAtomicJson(filePath, next, 0o600)
+    const lockedBlob = current.apiLocked
+      ? readJsonSafe<AppDataFile>(filePath)?.apiSecrets
+      : undefined
+    writeAtomicJson(filePath, sealAppData(next, lockedBlob), 0o600)
     return next
   })
   appDataQueue = op.catch(() => undefined)
@@ -268,6 +331,9 @@ export function updateUserAppData(
 
 export function initUserDataStore(): void {
   ensureUserDataDir()
+  // Re-write data left in plain text by earlier versions.
+  const stored = readJsonSafe<AppDataFile>(getAppDataFile())
+  if ((stored?.apiSaved || stored?.apiHistory) && canEncrypt()) void updateUserAppData({})
   ipcMain.handle('get-user-app-data', () => readUserAppData())
   ipcMain.handle('update-user-app-data', (_e, patch: unknown) => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {

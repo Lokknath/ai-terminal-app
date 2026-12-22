@@ -20,6 +20,8 @@ import ClipboardHistoryModal from './components/ClipboardHistoryModal'
 import PaneErrorBoundary from './components/PaneErrorBoundary'
 import { ArrowLeft, Terminal, Plus, Bot, Globe, Columns, Sparkles } from 'lucide-react'
 import { getAccountEnv, getProviderCliCommand } from './types'
+import { isMainWindow } from './utils/window'
+import { reconcileLayout, resizeWidth, snapItem, splitItem } from './utils/pane-layout'
 import 'react-grid-layout/css/styles.css'
 import 'react-resizable/css/styles.css'
 
@@ -61,6 +63,14 @@ function readWorkspace(): {
     },
     dockedIds: [] as string[],
     updatedAt: 0
+  }
+  // Extra windows start empty; their panes arrive from disk or from another window.
+  if (!isMainWindow) {
+    return {
+      ...fallback,
+      panes: [],
+      layouts: { lg: [], md: [], sm: [], xs: [], xxs: [] }
+    }
   }
   try {
     const raw = localStorage.getItem(workspaceKey)
@@ -515,7 +525,7 @@ function AppShell(): JSX.Element {
           viewMode: state.viewMode,
           updatedAt: Date.now()
         }
-        localStorage.setItem(workspaceKey, JSON.stringify(payload))
+        if (isMainWindow) localStorage.setItem(workspaceKey, JSON.stringify(payload))
         void window.api.saveWorkspaceSession(payload)
       } catch {
         setAppError('Workspace changes could not be saved on this device.')
@@ -527,7 +537,7 @@ function AppShell(): JSX.Element {
   // Reconcile disk workspace session when localStorage is absent or older (e.g. dev vs packaged builds)
   useEffect(() => {
     try {
-      const hasLocal = Boolean(localStorage.getItem(workspaceKey))
+      const hasLocal = isMainWindow && Boolean(localStorage.getItem(workspaceKey))
       window.api
         .loadWorkspaceSession()
         .then((rawDiskSession: unknown) => {
@@ -564,14 +574,8 @@ function AppShell(): JSX.Element {
     }
   }, [dispatch, savedWorkspace.updatedAt])
 
-  // Listen to external OAuth redirects caught by loopback server or custom protocols
+  // Refresh accounts after an external sign-in returns through the app's URL scheme
   useEffect(() => {
-    const unsubOAuth = window.electron.ipcRenderer.on('oauth-callback-received', () => {
-      window.api.getAIAccounts().then((accounts) => {
-        dispatch({ type: 'SET_AI_ACCOUNTS', accounts })
-      })
-    })
-
     const unsubProto = window.electron.ipcRenderer.on('oauth-protocol-opened', () => {
       window.api.getAIAccounts().then((accounts) => {
         dispatch({ type: 'SET_AI_ACCOUNTS', accounts })
@@ -579,7 +583,6 @@ function AppShell(): JSX.Element {
     })
 
     return () => {
-      unsubOAuth()
       unsubProto()
     }
   }, [dispatch])
@@ -790,48 +793,6 @@ function AppShell(): JSX.Element {
     return result
   }, [])
 
-  const computeLayoutForPanes = useCallback(
-    (paneList: GridPane[]): ResponsiveLayouts => {
-      const visible = paneList.filter((p) => !state.dockedSessionIds.includes(p.id))
-      let items: LayoutItem[]
-      if (visible.length <= 1) {
-        items = visible.map((p) => ({
-          i: p.id,
-          x: 0,
-          y: 0,
-          w: 12,
-          h: 8,
-          minW: 2,
-          minH: 2
-        }))
-      } else if (visible.length === 2) {
-        items = [
-          { i: visible[0].id, x: 0, y: 0, w: 6, h: 8, minW: 2, minH: 2 },
-          { i: visible[1].id, x: 6, y: 0, w: 6, h: 8, minW: 2, minH: 2 }
-        ]
-      } else {
-        const boxes = computeLayoutBoxes('tidy', visible)
-        items = boxes.map((box) => ({
-          i: box.id,
-          x: box.x,
-          y: box.y,
-          w: box.w,
-          h: box.h,
-          minW: 2,
-          minH: 2
-        }))
-      }
-      return {
-        lg: items,
-        md: items,
-        sm: items,
-        xs: items,
-        xxs: items
-      }
-    },
-    [state.dockedSessionIds]
-  )
-
   const addTerminal = useCallback(
     (
       cwd = '~',
@@ -909,12 +870,7 @@ function AppShell(): JSX.Element {
         accountId,
         env: envToPass
       }
-      setPanes((prev) => {
-        const nextPanes = [...prev, newPane]
-        const nextLayouts = computeLayoutForPanes(nextPanes)
-        setLayouts(nextLayouts)
-        return nextPanes
-      })
+      setPanes((prev) => [...prev, newPane])
       dispatch({
         type: 'ADD_TERMINAL',
         terminal: {
@@ -930,7 +886,7 @@ function AppShell(): JSX.Element {
       dispatch({ type: 'SET_MODE', mode: 'code' })
       dispatch({ type: 'SET_ACTIVE_SESSION', id: newId })
     },
-    [dispatch, panes, state.aiAccounts, state.terminals, computeLayoutForPanes]
+    [dispatch, panes, state.aiAccounts, state.terminals]
   )
 
   const renameTerminalSession = useCallback(
@@ -1000,12 +956,7 @@ function AppShell(): JSX.Element {
         partition: resolvedPartition,
         accountId: resolvedAccountId
       }
-      setPanes((prev) => {
-        const nextPanes = [...prev, newPane]
-        const nextLayouts = computeLayoutForPanes(nextPanes)
-        setLayouts(nextLayouts)
-        return nextPanes
-      })
+      setPanes((prev) => [...prev, newPane])
       dispatch({
         type: 'ADD_TERMINAL',
         terminal: { id: newId, name: title, cwd: 'https://', providerId: 'web' }
@@ -1013,19 +964,14 @@ function AppShell(): JSX.Element {
       dispatch({ type: 'SET_MODE', mode: 'code' })
       dispatch({ type: 'SET_ACTIVE_SESSION', id: newId })
     },
-    [dispatch, computeLayoutForPanes, state.aiAccounts, resolveWebAccountByHint]
+    [dispatch, state.aiAccounts, resolveWebAccountByHint]
   )
 
 
   const removePane = useCallback(
     (idToRemove: string) => {
       window.electron.ipcRenderer.send('pty-kill', idToRemove)
-      setPanes((prev) => {
-        const remaining = prev.filter((p) => p.id !== idToRemove)
-        const nextLayouts = computeLayoutForPanes(remaining)
-        setLayouts(nextLayouts)
-        return remaining
-      })
+      setPanes((prev) => prev.filter((p) => p.id !== idToRemove))
       dispatch({ type: 'REMOVE_TERMINAL', id: idToRemove })
 
       // Handle active and focus session transitions if the removed pane was active/focused
@@ -1044,7 +990,7 @@ function AppShell(): JSX.Element {
         })
       }
     },
-    [dispatch, panes, computeLayoutForPanes, state.activeSessionId, state.focusSessionId]
+    [dispatch, panes, state.activeSessionId, state.focusSessionId]
   )
 
   // Global productivity keyboard shortcuts
@@ -1230,35 +1176,12 @@ function AppShell(): JSX.Element {
       position: 'left' | 'right' | 'top' | 'bottom' | 'full' | 'quad-tl' | 'quad-tr'
     ) => {
       setLayouts((prev) => {
-        const current = prev.lg || []
-        const updated = current.map((item) => {
-          if (item.i !== paneId) return item
-          switch (position) {
-            case 'left':
-              return { ...item, x: 0, y: 0, w: 6, h: 8 }
-            case 'right':
-              return { ...item, x: 6, y: 0, w: 6, h: 8 }
-            case 'top':
-              return { ...item, x: 0, y: 0, w: 12, h: 4 }
-            case 'bottom':
-              return { ...item, x: 0, y: 4, w: 12, h: 4 }
-            case 'full':
-              return { ...item, x: 0, y: 0, w: 12, h: 8 }
-            case 'quad-tl':
-              return { ...item, x: 0, y: 0, w: 6, h: 4 }
-            case 'quad-tr':
-              return { ...item, x: 6, y: 0, w: 6, h: 4 }
-            default:
-              return item
-          }
-        })
-        return {
-          lg: updated,
-          md: updated,
-          sm: updated,
-          xs: updated,
-          xxs: updated
-        }
+        const updated = snapItem(
+          prev.lg || [],
+          paneId,
+          position === 'quad-tl' ? 'left' : position === 'quad-tr' ? 'right' : position
+        )
+        return { lg: updated, md: updated, sm: updated, xs: updated, xxs: updated }
       })
       setIsDragging(false)
       setDraggedPaneId(null)
@@ -1267,35 +1190,10 @@ function AppShell(): JSX.Element {
   )
 
   const handleQuickResize = useCallback((paneId: string, percent: number) => {
+    const width = percent === 33 ? 4 : percent === 50 ? 6 : percent === 67 ? 8 : 12
     setLayouts((prev) => {
-      const current = prev.lg || []
-      const targetW = percent === 33 ? 4 : percent === 50 ? 6 : percent === 67 ? 8 : 12
-      const targetItem = current.find((item) => item.i === paneId)
-      if (!targetItem) return prev
-
-      const updated = current.map((item) => {
-        if (item.i === paneId) {
-          return { ...item, w: targetW }
-        }
-        // If expanded to full width 12, push down pane in same row
-        if (targetW === 12 && item.y === targetItem.y) {
-          return { ...item, y: item.y + (targetItem.h || 4) }
-        }
-        // If in same row and target changed to 4 or 8, adjust neighbor to fit remaining
-        if (item.y === targetItem.y && Math.abs(item.x - targetItem.x) <= 6 && item.i !== paneId) {
-          const neighborW = Math.max(12 - targetW, 3)
-          return { ...item, w: neighborW, x: targetItem.x === 0 ? targetW : 0 }
-        }
-        return item
-      })
-
-      return {
-        lg: updated,
-        md: updated,
-        sm: updated,
-        xs: updated,
-        xxs: updated
-      }
+      const updated = resizeWidth(prev.lg || [], paneId, width)
+      return { lg: updated, md: updated, sm: updated, xs: updated, xxs: updated }
     })
   }, [])
 
@@ -1373,52 +1271,11 @@ function AppShell(): JSX.Element {
       })
 
       setLayouts((prev) => {
-        const current = prev.lg || []
-        const sourceItem = current.find((item) => item.i === sourcePaneId)
-        const updated = current.map((item) => {
-          if (item.i === sourcePaneId) {
-            if (direction === 'right') {
-              return { ...item, w: 6 }
-            } else {
-              return { ...item, h: 4 }
-            }
-          }
-          return item
-        })
-
-        const newItem: LayoutItem =
-          direction === 'right'
-            ? {
-                i: newId,
-                x: sourceItem ? (sourceItem.x === 0 ? 6 : 0) : 6,
-                y: sourceItem ? sourceItem.y : 0,
-                w: 6,
-                h: sourceItem ? sourceItem.h : 8,
-                minW: 2,
-                minH: 2
-              }
-            : {
-                i: newId,
-                x: sourceItem ? sourceItem.x : 0,
-                y: sourceItem ? sourceItem.y + 4 : 4,
-                w: sourceItem ? sourceItem.w : 6,
-                h: 4,
-                minW: 2,
-                minH: 2
-              }
-
-        updated.push(newItem)
-
-        return {
-          lg: updated,
-          md: updated,
-          sm: updated,
-          xs: updated,
-          xxs: updated
-        }
+        const updated = splitItem(prev.lg || [], sourcePaneId, newId, direction)
+        return { lg: updated, md: updated, sm: updated, xs: updated, xxs: updated }
       })
     },
-    [panes.length, dispatch, state.aiAccounts]
+    [panes, dispatch, state.aiAccounts, state.terminals, resolveWebAccountByHint]
   )
 
   const applyLayout = useCallback(
@@ -1852,16 +1709,65 @@ function AppShell(): JSX.Element {
   // With 8 rows and margin [8, 8], there are 7 vertical gaps (7 * 8 = 56px) plus outer padding.
   const availableGridHeight = Math.max(160, gridHeight - topBarHeight - 64)
   const gridRowHeight = Math.max(38, Math.floor(availableGridHeight / 8))
-  const responsiveLayouts = useMemo(() => {
-    const base = layouts.lg || []
-    return {
-      lg: layouts.lg || base,
-      md: layouts.md || base,
-      sm: layouts.sm || base,
-      xs: layouts.xs || base,
-      xxs: layouts.xxs || base
+  // Fill the gap left by closed or docked panes and place new ones, without
+  // disturbing sizes the user already chose.
+  const visibleKey = visiblePanes.map((p) => p.id).join('|')
+  const gridItems = useMemo(
+    () => reconcileLayout(layouts.lg || [], visibleKey ? visibleKey.split('|') : []),
+    [layouts, visibleKey]
+  )
+  const responsiveLayouts = useMemo(
+    () => ({ lg: gridItems, md: gridItems, sm: gridItems, xs: gridItems, xxs: gridItems }),
+    [gridItems]
+  )
+
+  const movePane = useCallback(
+    async (paneId: string) => {
+      const pane = panes.find((p) => p.id === paneId)
+      if (!pane) return
+      if (!(await window.api.movePaneToWindow(pane, isMainWindow ? 'new' : 'main'))) return
+      // No pty-kill: the shell keeps running and re-attaches in the other window.
+      setPanes((prev) => prev.filter((p) => p.id !== paneId))
+      dispatch({ type: 'REMOVE_TERMINAL', id: paneId })
+    },
+    [panes, dispatch]
+  )
+
+  useEffect(() => {
+    if (!accountsReady) return
+    const receive = (): void => {
+      void window.api.takeWindowPanes().then((incoming) => {
+        for (const pane of incoming as GridPane[]) {
+          setPanes((prev) => (prev.some((p) => p.id === pane.id) ? prev : [...prev, pane]))
+          dispatch({
+            type: 'ADD_TERMINAL',
+            terminal: {
+              id: pane.id,
+              name: pane.name,
+              cwd: pane.cwd || '~',
+              command: pane.command,
+              providerId: pane.providerId || (pane.type === 'webchat' ? 'web' : 'local'),
+              accountId: pane.accountId,
+              env: pane.env
+            }
+          })
+        }
+        if (incoming.length > 0) dispatch({ type: 'SET_MODE', mode: 'code' })
+      })
     }
-  }, [layouts])
+    receive()
+    return window.api.onPanesAvailable(receive)
+  }, [accountsReady, dispatch])
+
+  useEffect(
+    () =>
+      window.api.onAccountsChanged(() => {
+        void window.api
+          .getAIAccounts()
+          .then((accounts) => dispatch({ type: 'SET_AI_ACCOUNTS', accounts }))
+      }),
+    [dispatch]
+  )
 
   return (
     <div
@@ -2504,13 +2410,17 @@ function AppShell(): JSX.Element {
                   className="layout"
                   width={gridWidth}
                   layouts={responsiveLayouts}
-                  onLayoutChange={(_layout, allLayouts) => setLayouts(allLayouts)}
+                  onLayoutChange={(_layout, allLayouts) => {
+                    // Before panes mount the grid reports an empty layout; keep the saved one.
+                    if (accountsReady) setLayouts(allLayouts)
+                  }}
                   // Breakpoints use the grid's width after the sidebar, not the outer window.
                   // Keep a two-pane workspace beside the sidebar at the default window size.
                   breakpoints={{ lg: 960, md: 720, sm: 480, xs: 320, xxs: 0 }}
                   cols={{ lg: 12, md: 12, sm: 12, xs: 12, xxs: 12 }}
                   rowHeight={gridRowHeight}
                   draggableHandle=".drag-handle"
+                  draggableCancel="button, input, select, textarea, a, [role='button'], [role='menu'], .no-drag"
                   margin={[8, 8]}
                   containerPadding={[0, 0]}
                   isDraggable={state.viewMode !== 'full'}
@@ -2620,7 +2530,7 @@ function AppShell(): JSX.Element {
                     visiblePanes.map((pane, i) => {
                       const isFull = state.viewMode === 'full'
                       const isActive = pane.id === activePane?.id
-                      const paneLayout = layouts.lg?.find((l) => l.i === pane.id)
+                      const paneLayout = gridItems.find((l) => l.i === pane.id)
                       return (
                         <div
                           key={pane.id}
@@ -2706,6 +2616,7 @@ function AppShell(): JSX.Element {
                                 dispatch({ type: 'SET_VIEW_MODE', viewMode: 'full' })
                               }}
                               onDock={() => dispatch({ type: 'DOCK_SESSION', id: pane.id })}
+                              onMoveWindow={() => void movePane(pane.id)}
                               onClose={() => removePane(pane.id)}
                               onRename={(newName) => renameTerminalSession(pane.id, newName)}
                               onSendMessage={(targetId, msg) =>
@@ -2829,6 +2740,7 @@ function AppShell(): JSX.Element {
                                 dispatch({ type: 'SET_VIEW_MODE', viewMode: 'full' })
                               }}
                               onDock={() => dispatch({ type: 'DOCK_SESSION', id: pane.id })}
+                              onMoveWindow={() => void movePane(pane.id)}
                               onClose={() => removePane(pane.id)}
                               onUrlChange={(newUrl) => {
                                 setPanes((prev) =>

@@ -54,9 +54,14 @@ function SwarmTerminalCard({
       .catch(() => {})
   }
 
+  const waitingKind = terminal.agentState?.waitingKind || 'approval'
   const statusColor = isWaiting ? '#f59e0b' : isWorking ? '#10b981' : isDone ? '#38bdf8' : '#94a3b8'
   const statusLabel = isWaiting
-    ? 'Blocked on Input'
+    ? waitingKind === 'selection'
+      ? 'Needs Selection'
+      : waitingKind === 'question'
+        ? 'Asked Question'
+        : 'Blocked on Input'
     : isWorking
       ? 'Working...'
       : isDone
@@ -158,7 +163,7 @@ function SwarmTerminalCard({
       </div>
 
       <div className="nexus-account-card-actions" style={{ display: 'flex', gap: '6px' }}>
-        {isWaiting ? (
+        {isWaiting && waitingKind === 'approval' ? (
           <>
             <button
               type="button"

@@ -31,7 +31,10 @@ import {
   Key,
   Edit2,
   MessageSquareQuote,
-  Send
+  Send,
+  Loader2,
+  Clock,
+  ExternalLink
 } from 'lucide-react'
 import {
   AIAccount,
@@ -42,9 +45,23 @@ import {
 import {
   detectAgentState,
   getSuggestedAutoInput,
+  isDestructivePrompt,
   stripAnsi,
   type AgentDetectionResult
 } from '../utils/agent-state-detector'
+import {
+  AUTO_RESUME_VERIFY_WINDOW_MS,
+  MAX_AUTO_RESUME_ATTEMPTS,
+  RATE_LIMIT_DETECTION_REGEX,
+  extractRateLimitMessage,
+  formatCountdownDuration,
+  getNextBackoffMs,
+  inferResumeCommandMode,
+  parseResetDelayMs,
+  type ResumeCommandMode
+} from '../utils/rate-limit'
+import { formatTerminalPastePayload } from '../utils/terminal-paste'
+import { isMainWindow } from '../utils/window'
 import EnvInspectorModal from './EnvInspectorModal'
 import { SubscriptionBadge } from './SubscriptionBadge'
 import type { GitBranchInfo } from '../../../preload'
@@ -84,6 +101,7 @@ interface TerminalPaneProps {
   onQuickResize?: (percent: number) => void
   onMaximize?: () => void
   onDock?: () => void
+  onMoveWindow?: () => void
   onClose: () => void
   onRename?: (newName: string) => void
   onSendMessage?: (targetId: string, message: string) => boolean | Promise<boolean>
@@ -111,6 +129,7 @@ export default function TerminalPane({
   onQuickResize,
   onMaximize,
   onDock,
+  onMoveWindow,
   onClose,
   onRename,
   onSendMessage,
@@ -187,6 +206,18 @@ export default function TerminalPane({
   const [rateLimitPaused, setRateLimitPaused] = useState<{
     message: string
     detectedAt: number
+    suggestedWaitMs: number | null
+    fingerprint: string
+    resumeMode: ResumeCommandMode
+    retryCount: number
+    statusNote?: string
+  } | null>(null)
+  const [waitResumeState, setWaitResumeState] = useState<{
+    targetAt: number
+    totalMs: number
+    remainingSec: number
+    mode: ResumeCommandMode
+    retryCount: number
   } | null>(null)
   const [isHandoffRunning, setIsHandoffRunning] = useState(false)
   const [terminalError, setTerminalError] = useState<string | null>(null)
@@ -203,13 +234,34 @@ export default function TerminalPane({
     const saved = localStorage.getItem('nexus-terminal-font-size')
     return saved ? Math.max(10, Math.min(28, parseFloat(saved))) : 14
   })
+  const terminalFontSizeRef = useRef<number>(terminalFontSize)
+  terminalFontSizeRef.current = terminalFontSize
+  const [workingElapsedSec, setWorkingElapsedSec] = useState(0)
+  const workingStartedAtRef = useRef<number | null>(null)
   const stdoutBufferRef = useRef<string>('')
+  const isPtyExitedRef = useRef<boolean>(false)
+  const rateLimitPausedRef = useRef(rateLimitPaused)
+  rateLimitPausedRef.current = rateLimitPaused
+  const waitResumeStateRef = useRef(waitResumeState)
+  waitResumeStateRef.current = waitResumeState
+  const dismissedRateLimitFingerprintRef = useRef<string>('')
+  const autoResumeVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const autoResumeAttemptRef = useRef<{
+    at: number
+    retryCount: number
+    fingerprint: string
+    mode: ResumeCommandMode
+  } | null>(null)
   const lastNotifiedStatusRef = useRef<string>('')
   const activeSessionIdRef = useRef(state.activeSessionId)
   const viewModeRef = useRef(state.viewMode)
   const [isScrolledUp, setIsScrolledUp] = useState(false)
   const lastReportedStatusRef = useRef<string>('idle')
+  const lastReportedQuestionRef = useRef<string | undefined>(undefined)
   const detectionDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const silenceSettlementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const scheduleSilenceRef = useRef<(() => void) | null>(null)
+  const lastPtyOutputAtRef = useRef<number>(0)
   const manualActionTimestampRef = useRef<number>(0)
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
@@ -341,12 +393,24 @@ export default function TerminalPane({
         (!moreMenuPortalRef.current || !moreMenuPortalRef.current.contains(target))
       ) {
         setShowMoreMenu(false)
+        setMoreMenuPos(null)
+      }
+    }
+    const handleEscape = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        setShowMoreMenu(false)
+        setMoreMenuPos(null)
+        termInstanceRef.current?.focus()
       }
     }
     if (showMoreMenu) {
       document.addEventListener('mousedown', handleClickOutside)
+      document.addEventListener('keydown', handleEscape)
     }
-    return () => document.removeEventListener('mousedown', handleClickOutside)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('keydown', handleEscape)
+    }
   }, [showMoreMenu])
 
   useEffect(() => {
@@ -405,6 +469,8 @@ export default function TerminalPane({
   const autoEnter = termSession?.autoEnter ?? false
   const preventSleep = termSession?.preventSleep ?? false
   const effectiveAgentStatus = termSession?.agentState?.status ?? agentDetection.status
+  const effectiveWaitingKind =
+    termSession?.agentState?.waitingKind ?? agentDetection.waitingKind ?? 'approval'
   const effectivePromptQuestion =
     termSession?.agentState?.promptQuestion !== undefined
       ? termSession.agentState.promptQuestion
@@ -427,12 +493,16 @@ export default function TerminalPane({
         promptQuestion: undefined,
         lastActiveAt: Date.now()
       }
+      lastReportedStatusRef.current = 'working'
+      lastReportedQuestionRef.current = undefined
+      lastNotifiedStatusRef.current = 'working'
       setAgentDetection(nextState)
       dispatch({
         type: 'UPDATE_TERMINAL_AGENT_STATE',
         id,
         agentState: nextState
       })
+      scheduleSilenceRef.current?.()
       if (isAuto) {
         void window.api
           .sendDesktopNotification({
@@ -461,12 +531,16 @@ export default function TerminalPane({
         promptQuestion: undefined,
         lastActiveAt: Date.now()
       }
+      lastReportedStatusRef.current = 'working'
+      lastReportedQuestionRef.current = undefined
+      lastNotifiedStatusRef.current = 'working'
       setAgentDetection(nextState)
       dispatch({
         type: 'UPDATE_TERMINAL_AGENT_STATE',
         id,
         agentState: nextState
       })
+      scheduleSilenceRef.current?.()
       if (isAuto) {
         void window.api
           .sendDesktopNotification({
@@ -494,6 +568,8 @@ export default function TerminalPane({
       promptQuestion: undefined,
       lastActiveAt: Date.now()
     }
+    lastReportedStatusRef.current = 'idle'
+    lastReportedQuestionRef.current = undefined
     setAgentDetection(nextState)
     dispatch({
       type: 'UPDATE_TERMINAL_AGENT_STATE',
@@ -502,9 +578,16 @@ export default function TerminalPane({
     })
   }, [id, dispatch])
 
-  // Run Auto-Approve / Auto-Enter if waiting and either autoApprove or autoEnter is active
+  // Run Auto-Approve / Auto-Enter only on explicit approval prompts (never auto-reply to open questions/selections)
   useEffect(() => {
-    if (effectiveAgentStatus === 'waiting' && (autoApprove || autoEnter)) {
+    if (
+      effectiveAgentStatus === 'waiting' &&
+      effectiveWaitingKind === 'approval' &&
+      (autoApprove || autoEnter) &&
+      !isDestructivePrompt(
+        `${effectivePromptQuestion || ''}\n${stripAnsi(stdoutBufferRef.current).slice(-800)}`
+      )
+    ) {
       if (autoApproveTimerRef.current) clearTimeout(autoApproveTimerRef.current)
       autoApproveTimerRef.current = setTimeout(() => {
         const suggestion = getSuggestedAutoInput(effectivePromptQuestion, stdoutBufferRef.current)
@@ -530,6 +613,7 @@ export default function TerminalPane({
     }
   }, [
     effectiveAgentStatus,
+    effectiveWaitingKind,
     autoApprove,
     autoEnter,
     effectivePromptQuestion,
@@ -537,9 +621,14 @@ export default function TerminalPane({
     executeEnter
   ])
 
-  // Global hotkeys for in-pane approval: when this terminal is active & waiting, pressing 'y' approves, 'n' denies, and 'Enter' sends enter
+  // Global hotkeys for in-pane approval: restricted to approval prompts so user answers to questions/selections aren't hijacked
   useEffect(() => {
-    if (effectiveAgentStatus !== 'waiting' || state.activeSessionId !== id) return undefined
+    if (
+      effectiveAgentStatus !== 'waiting' ||
+      effectiveWaitingKind !== 'approval' ||
+      state.activeSessionId !== id
+    )
+      return undefined
     const handleKeyDown = (e: KeyboardEvent): void => {
       const activeTag = (document.activeElement as HTMLElement)?.tagName
       if (['INPUT', 'TEXTAREA'].includes(activeTag)) return
@@ -556,7 +645,15 @@ export default function TerminalPane({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [effectiveAgentStatus, state.activeSessionId, id, executeApproval, executeDeny, executeEnter])
+  }, [
+    effectiveAgentStatus,
+    effectiveWaitingKind,
+    state.activeSessionId,
+    id,
+    executeApproval,
+    executeDeny,
+    executeEnter
+  ])
 
   // Synchronize terminal font zoom across all open panes
   useEffect(() => {
@@ -584,6 +681,24 @@ export default function TerminalPane({
     window.addEventListener('nexus-zoom-terminal', handleZoomEvent)
     return () => window.removeEventListener('nexus-zoom-terminal', handleZoomEvent)
   }, [])
+
+  // Re-fit terminal when banners or mode changes alter available height
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (terminalRef.current?.clientWidth && terminalRef.current?.clientHeight) {
+        try {
+          fitAddonRef.current?.fit()
+          const term = termInstanceRef.current
+          if (term) {
+            window.electron.ipcRenderer.send('pty-resize', id, term.cols, term.rows)
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 60)
+    return () => clearTimeout(timer)
+  }, [rateLimitPaused, showSpeakDock, effectiveAgentStatus, terminalError, state.mode, id])
 
   const activeEnvRef = useRef<Record<string, string>>({})
   const previousAccountsRef = useRef<AIAccount[]>([])
@@ -657,6 +772,17 @@ export default function TerminalPane({
     activeEnvRef.current = activeEnv
   }, [activeEnv])
 
+  // A pane tied to an account that no longer exists (or has not loaded) must not
+  // start a shell: it would silently run under another account's credentials.
+  const accountMissing =
+    Boolean(selectedAccountId && selectedAccountId !== 'all') &&
+    !state.aiAccounts.some((a) => a.id === selectedAccountId) &&
+    !(env && Object.keys(env).length > 0)
+  const accountMissingRef = useRef(accountMissing)
+  useEffect(() => {
+    accountMissingRef.current = accountMissing
+  }, [accountMissing])
+
   const [gitInfo, setGitInfo] = useState<GitBranchInfo | null>(null)
   const [copiedBranch, setCopiedBranch] = useState(false)
   const [showEnvModal, setShowEnvModal] = useState(false)
@@ -689,6 +815,7 @@ export default function TerminalPane({
     }
     window.api.forceKillTerminal(id)
     setTimeout(() => {
+      if (accountMissing) return
       window.electron.ipcRenderer.send('pty-restart', id, name, cwd, command, activeEnv)
       if (termInstanceRef.current) {
         termInstanceRef.current.write(
@@ -707,7 +834,8 @@ export default function TerminalPane({
 
   const provider = getProvider(providerId)
 
-  // Clipboard paste helper for tokens, text, and screenshots/images
+  // Clipboard paste helper for tokens, text, screenshots/images
+  // Uses bracketed paste mode when available to prevent multiline premature Enter submission
   const pasteFromClipboard = async (andSubmit = false): Promise<void> => {
     try {
       let text = await window.api.readClipboardText().catch(() => '')
@@ -741,20 +869,17 @@ export default function TerminalPane({
         return
       }
 
-      // Normalize multiline cURL and raw shell newlines for Unix PTY execution
-      let textToSend = text
-      if (text.includes('curl ') && text.includes('\\')) {
-        textToSend = text.replace(/\\\r?\n\s*/g, ' ')
-      } else {
-        textToSend = text.replace(/\r?\n/g, '\r')
+      const term = termInstanceRef.current
+      const inBracketedPaste = (term as unknown as { _core?: { _inputHandler?: { _parseBuffer?: unknown }; modes?: { bracketedPasteMode?: boolean } } })?._core?.modes?.bracketedPasteMode ?? true
+      const { payload, followWithEnter } = formatTerminalPastePayload(text, {
+        andSubmit,
+        bracketedPasteMode: inBracketedPaste
+      })
+      window.electron.ipcRenderer.send('pty-write', id, payload)
+      if (followWithEnter) {
+        setTimeout(() => window.electron.ipcRenderer.send('pty-write', id, '\r'), 60)
       }
-
-      if (andSubmit) {
-        textToSend = `${textToSend.trim()}\r`
-      }
-
-      window.electron.ipcRenderer.send('pty-write', id, textToSend)
-      termInstanceRef.current?.focus()
+      requestAnimationFrame(() => term?.focus())
 
       const charCount = text.length
       setPasteFeedback({
@@ -917,7 +1042,7 @@ export default function TerminalPane({
         "'JetBrains Mono', 'SF Mono', Menlo, Monaco, 'Cascadia Code', 'Fira Code', ui-monospace, monospace",
       fontSize: initialFontSize,
       lineHeight: 1.4,
-      letterSpacing: 0.3,
+      letterSpacing: 0,
       theme: {
         background: '#101114',
         foreground: '#f0f6fc',
@@ -1047,11 +1172,16 @@ export default function TerminalPane({
 
       const text = e.clipboardData?.getData('text/plain')
       if (text && text.trim()) {
-        const textToSend =
-          text.includes('curl ') && text.includes('\\')
-            ? text.replace(/\\\r?\n\s*/g, ' ')
-            : text.replace(/\r?\n/g, '\r')
-        window.electron.ipcRenderer.send('pty-write', id, textToSend)
+        // Use bracketed paste mode when available to prevent premature line submission
+        const inBracketedPaste = (term as unknown as { _core?: { modes?: { bracketedPasteMode?: boolean } } })?._core?.modes?.bracketedPasteMode ?? true
+        const { payload, followWithEnter } = formatTerminalPastePayload(text, {
+          andSubmit: false,
+          bracketedPasteMode: inBracketedPaste
+        })
+        window.electron.ipcRenderer.send('pty-write', id, payload)
+        if (followWithEnter) {
+          setTimeout(() => window.electron.ipcRenderer.send('pty-write', id, '\r'), 60)
+        }
         setPasteFeedback({ text: `Pasted (${text.length}c)`, success: true })
         setTimeout(() => setPasteFeedback(null), 1500)
       } else {
@@ -1075,6 +1205,12 @@ export default function TerminalPane({
       }
       fitAddon.fit()
       term.focus()
+      if (accountMissingRef.current) {
+        term.write(
+          '\x1b[33mThis terminal belongs to an account that is not available. Close it and open a new one from the account you want.\x1b[0m\r\n'
+        )
+        return
+      }
       window.electron.ipcRenderer.send(
         'pty-create',
         id,
@@ -1095,119 +1231,258 @@ export default function TerminalPane({
       }
     }, 120)
 
+    const getRenderedScreenTailLines = (): string[] => {
+      try {
+        const buffer = term.buffer.active
+        if (!buffer) return []
+        const lines: string[] = []
+        const start = Math.max(0, buffer.length - 40)
+        for (let row = start; row < buffer.length; row++) {
+          const line = buffer.getLine(row)
+          if (!line) continue
+          const text = line.translateToString(true).trimEnd()
+          if (text.trim().length > 0) {
+            lines.push(text)
+          }
+        }
+        return lines.slice(-12)
+      } catch {
+        return []
+      }
+    }
+
+    const notifyAgentTransition = (detected: AgentDetectionResult): void => {
+      if (
+        (detected.status === 'waiting' || detected.status === 'done') &&
+        lastNotifiedStatusRef.current !== detected.status
+      ) {
+        lastNotifiedStatusRef.current = detected.status
+        const isCurrentPaneFocused =
+          activeSessionIdRef.current === id && document.hasFocus() && !document.hidden
+        if (!isCurrentPaneFocused) {
+          const currentSelId = latestSelectedAccountIdRef.current
+          const propAccId = latestAccountIdRef.current
+          const currentProvId = latestProviderIdRef.current
+          const accounts = latestAccountsRef.current
+          const matchedAcc =
+            (currentSelId && currentSelId !== 'all'
+              ? accounts.find((a) => a.id === currentSelId)
+              : undefined) ||
+            (propAccId ? accounts.find((a) => a.id === propAccId) : undefined) ||
+            accounts.find((a) => a.providerId === currentProvId)
+          const subLabel = matchedAcc
+            ? `[${matchedAcc.name}]`
+            : currentProvId === 'claude'
+              ? '[Claude Pro]'
+              : currentProvId === 'chatgpt'
+                ? '[ChatGPT Plus]'
+                : currentProvId === 'gemini'
+                  ? '[Gemini Advanced]'
+                  : '[AI Agent]'
+          const waitTitlePrefix =
+            detected.waitingKind === 'selection'
+              ? 'Selection Needed'
+              : detected.waitingKind === 'question'
+                ? 'Question'
+                : 'Permission Needed'
+          const title =
+            detected.status === 'waiting'
+              ? `${subLabel} ${waitTitlePrefix}: ${latestNameRef.current}`
+              : `${subLabel} Finished: ${latestNameRef.current}`
+          const body =
+            detected.status === 'waiting'
+              ? detected.promptQuestion || 'An agent command requires confirmation'
+              : 'Task execution completed'
+          void window.api.sendDesktopNotification({ title, body, paneId: id }).catch(() => {})
+        }
+      } else if (detected.status === 'working') {
+        lastNotifiedStatusRef.current = 'working'
+      }
+    }
+
+    const scheduleSilenceSettlement = (): void => {
+      if (silenceSettlementTimerRef.current) {
+        clearTimeout(silenceSettlementTimerRef.current)
+        silenceSettlementTimerRef.current = null
+      }
+      if (lastReportedStatusRef.current !== 'working') return
+      const elapsed = lastPtyOutputAtRef.current > 0 ? Date.now() - lastPtyOutputAtRef.current : 0
+      const delayMs = Math.max(500, 4200 - elapsed)
+      silenceSettlementTimerRef.current = setTimeout(() => {
+        if (lastReportedStatusRef.current !== 'working') return
+        const idleMs = lastPtyOutputAtRef.current > 0 ? Date.now() - lastPtyOutputAtRef.current : 4200
+        evaluateAgentState(idleMs)
+        if (lastReportedStatusRef.current === 'working') {
+          scheduleSilenceSettlement()
+        }
+      }, delayMs)
+    }
+
+    const evaluateAgentState = (idleMsOverride?: number): void => {
+      if (Date.now() - manualActionTimestampRef.current < 2500) {
+        scheduleSilenceSettlement()
+        return
+      }
+      const idleMs =
+        idleMsOverride ??
+        (lastPtyOutputAtRef.current > 0 ? Date.now() - lastPtyOutputAtRef.current : 0)
+      const detected = detectAgentState(
+        stdoutBufferRef.current,
+        lastReportedStatusRef.current as AgentStatus,
+        {
+          screenLines: getRenderedScreenTailLines(),
+          idleMs
+        }
+      )
+      const hasChanged =
+        detected.status !== lastReportedStatusRef.current ||
+        (detected.status === 'waiting' &&
+          detected.promptQuestion !== lastReportedQuestionRef.current)
+
+      if (hasChanged) {
+        lastReportedStatusRef.current = detected.status
+        lastReportedQuestionRef.current = detected.promptQuestion
+        setAgentDetection(detected)
+        dispatch({
+          type: 'UPDATE_TERMINAL_AGENT_STATE',
+          id,
+          agentState: detected
+        })
+        notifyAgentTransition(detected)
+      }
+
+      if (lastReportedStatusRef.current === 'working') {
+        scheduleSilenceSettlement()
+      } else if (silenceSettlementTimerRef.current) {
+        clearTimeout(silenceSettlementTimerRef.current)
+        silenceSettlementTimerRef.current = null
+      }
+    }
+
+    scheduleSilenceRef.current = scheduleSilenceSettlement
+
     term.onData((data) => {
       window.electron.ipcRenderer.send('pty-write', id, data)
+      if (
+        data.length > 0 &&
+        (lastReportedStatusRef.current === 'done' ||
+          (lastReportedStatusRef.current === 'waiting' && data.includes('\r')))
+      ) {
+        const nextState: AgentDetectionResult = {
+          status: 'idle',
+          lastActiveAt: Date.now()
+        }
+        lastReportedStatusRef.current = 'idle'
+        lastReportedQuestionRef.current = undefined
+        setAgentDetection(nextState)
+        dispatch({
+          type: 'UPDATE_TERMINAL_AGENT_STATE',
+          id,
+          agentState: nextState
+        })
+      }
     })
 
     const onDataHandler = (_: unknown, data: string): void => {
+      lastPtyOutputAtRef.current = Date.now()
       const buffer = term.buffer.active
       const wasAtBottom = buffer ? buffer.viewportY >= buffer.baseY - 2 : true
       term.write(data, () => {
         if (wasAtBottom && (viewModeRef.current === 'full' || activeSessionIdRef.current === id)) {
           term.scrollToBottom()
         }
+        // Extract from rendered screen to avoid split-ANSI (e.g. "210m") artefacts on PTY chunks
+        const screenLines = (() => {
+          try {
+            const buf = term.buffer.active
+            if (!buf) return []
+            const result: string[] = []
+            const start = Math.max(0, buf.length - 20)
+            for (let row = start; row < buf.length; row++) {
+              const line = buf.getLine(row)
+              if (!line) continue
+              const t = line.translateToString(true).trimEnd()
+              if (t.trim().length > 0) result.push(t)
+            }
+            return result
+          } catch {
+            return []
+          }
+        })()
+        const rawScreenBlock = screenLines.slice(-8).join('\n')
+        if (RATE_LIMIT_DETECTION_REGEX.test(rawScreenBlock)) {
+          const fingerprint = rawScreenBlock.slice(0, 60)
+          if (fingerprint !== dismissedRateLimitFingerprintRef.current) {
+            const msg = extractRateLimitMessage(screenLines, stripAnsi(data))
+            const suggestedWaitMs = parseResetDelayMs(msg)
+            const resumeMode = inferResumeCommandMode(screenLines)
+            setRateLimitPaused((prev) => {
+              if (prev && fingerprint === (prev as { fingerprint?: string }).fingerprint) return prev
+              return {
+                message: msg,
+                detectedAt: Date.now(),
+                suggestedWaitMs,
+                fingerprint,
+                resumeMode,
+                retryCount: 0
+              }
+            })
+          }
+        } else if (autoResumeAttemptRef.current && autoResumeVerifyTimerRef.current) {
+          // Output arrived without quota error — the resume appears to have succeeded
+          const attempt = autoResumeAttemptRef.current
+          if (Date.now() - attempt.at < AUTO_RESUME_VERIFY_WINDOW_MS) {
+            clearTimeout(autoResumeVerifyTimerRef.current)
+            autoResumeVerifyTimerRef.current = null
+            autoResumeAttemptRef.current = null
+            setRateLimitPaused(null)
+            setWaitResumeState(null)
+            void window.api.sendDesktopNotification({
+              title: `✅ Resumed: ${name}`,
+              body: `Quota wait finished — agent is running again`,
+              paneId: id
+            }).catch(() => {})
+          }
+        }
       })
       const cleanData = stripAnsi(data)
-      const rateLimitRegex =
-        /rate limit reached|hit usage limit|resets in|resets at|429 too many requests|quota exceeded|you've hit the limit|usage limit exceeded/i
-      if (rateLimitRegex.test(cleanData)) {
-        setRateLimitPaused({
-          message: cleanData.trim().slice(0, 150),
-          detectedAt: Date.now()
-        })
-      }
       const localhostMatch = cleanData.match(/https?:\/\/(?:localhost|127\.0\.0\.1):(\d{2,5})/i)
       if (localhostMatch) {
         setDetectedLocalhostUrl(localhostMatch[0])
       }
 
-      // Herdr-style Agent State Detection (debounced to eliminate React render storms)
+      // Agent state detection (debounced + backed by rendered xterm buffer and silence settlement)
       stdoutBufferRef.current = (stdoutBufferRef.current + data).slice(-5000)
 
       if (detectionDebounceTimerRef.current) {
         clearTimeout(detectionDebounceTimerRef.current)
       }
+      if (silenceSettlementTimerRef.current) {
+        clearTimeout(silenceSettlementTimerRef.current)
+      }
       detectionDebounceTimerRef.current = setTimeout(() => {
-        // Skip re-detection during cooldown after manual approval or deny
-        if (Date.now() - manualActionTimestampRef.current < 2500) {
-          return
-        }
+        evaluateAgentState(0)
+      }, 150)
+    }
 
-        const detected = detectAgentState(
-          stdoutBufferRef.current,
-          lastReportedStatusRef.current as AgentStatus
-        )
-        const hasChanged =
-          detected.status !== lastReportedStatusRef.current ||
-          (detected.status === 'waiting' &&
-            detected.promptQuestion !== agentDetection.promptQuestion)
-
-        if (hasChanged) {
+    const onHistoryHandler = (_: unknown, historyData: string): void => {
+      if (typeof historyData === 'string' && historyData.length > 0) {
+        hasReceivedHistoryRef.current = true
+        lastPtyOutputAtRef.current = Date.now() - 5000
+        stdoutBufferRef.current = historyData.slice(-5000)
+        term.write(historyData, () => {
+          const detected = detectAgentState(stdoutBufferRef.current, 'idle', {
+            screenLines: getRenderedScreenTailLines(),
+            idleMs: 5000
+          })
           lastReportedStatusRef.current = detected.status
+          lastReportedQuestionRef.current = detected.promptQuestion
           setAgentDetection(detected)
           dispatch({
             type: 'UPDATE_TERMINAL_AGENT_STATE',
             id,
             agentState: detected
           })
-
-          // Send desktop notification when agent enters waiting or done state
-          if (
-            (detected.status === 'waiting' || detected.status === 'done') &&
-            lastNotifiedStatusRef.current !== detected.status
-          ) {
-            lastNotifiedStatusRef.current = detected.status
-            const isCurrentPaneFocused =
-              activeSessionIdRef.current === id && document.hasFocus() && !document.hidden
-            if (!isCurrentPaneFocused) {
-              const currentSelId = latestSelectedAccountIdRef.current
-              const propAccId = latestAccountIdRef.current
-              const currentProvId = latestProviderIdRef.current
-              const accounts = latestAccountsRef.current
-              const matchedAcc =
-                (currentSelId && currentSelId !== 'all'
-                  ? accounts.find((a) => a.id === currentSelId)
-                  : undefined) ||
-                (propAccId ? accounts.find((a) => a.id === propAccId) : undefined) ||
-                accounts.find((a) => a.providerId === currentProvId)
-              const subLabel = matchedAcc
-                ? `[${matchedAcc.name}]`
-                : currentProvId === 'claude'
-                  ? '[Claude Pro]'
-                  : currentProvId === 'chatgpt'
-                    ? '[ChatGPT Plus]'
-                    : currentProvId === 'gemini'
-                      ? '[Gemini Advanced]'
-                      : '[AI Agent]'
-              const title =
-                detected.status === 'waiting'
-                  ? `${subLabel} Permission Needed: ${latestNameRef.current}`
-                  : `${subLabel} Finished: ${latestNameRef.current}`
-              const body =
-                detected.status === 'waiting'
-                  ? detected.promptQuestion || 'An agent command requires confirmation'
-                  : 'Task execution completed'
-              void window.api.sendDesktopNotification({ title, body, paneId: id }).catch(() => {})
-            }
-          } else if (detected.status === 'working') {
-            lastNotifiedStatusRef.current = 'working'
-          }
-        }
-      }, 120)
-    }
-
-    const onHistoryHandler = (_: unknown, historyData: string): void => {
-      if (typeof historyData === 'string' && historyData.length > 0) {
-        hasReceivedHistoryRef.current = true
-        term.write(historyData)
-        stdoutBufferRef.current = historyData.slice(-5000)
-        const detected = detectAgentState(stdoutBufferRef.current)
-        lastReportedStatusRef.current = detected.status
-        setAgentDetection(detected)
-        dispatch({
-          type: 'UPDATE_TERMINAL_AGENT_STATE',
-          id,
-          agentState: detected
         })
       }
     }
@@ -1217,6 +1492,7 @@ export default function TerminalPane({
     window.electron.ipcRenderer.on(`pty-out-${id}`, onDataHandler)
     const onErrorHandler = (_: unknown, message: string): void => setTerminalError(message)
     const onExitHandler = (_: unknown, result: number | { exitCode?: number }): void => {
+      isPtyExitedRef.current = true
       const exitCode = typeof result === 'number' ? result : result?.exitCode
       setTerminalError(
         `Shell exited${typeof exitCode === 'number' ? ` (${exitCode})` : ''}. Restart this session to continue.`
@@ -1236,13 +1512,13 @@ export default function TerminalPane({
           const width = terminalRef.current.clientWidth
           // Auto-adjust font size in narrow split panes so interactive TUIs (like Gemini/Antigravity CLI)
           // maintain at least ~70 columns without garbled line wraps or broken status bars.
-          let targetFontSize = terminalFontSize
+          let targetFontSize = terminalFontSizeRef.current
           if (width < 450) {
-            targetFontSize = Math.min(terminalFontSize, 10)
+            targetFontSize = Math.min(terminalFontSizeRef.current, 10)
           } else if (width < 560) {
-            targetFontSize = Math.min(terminalFontSize, 11)
+            targetFontSize = Math.min(terminalFontSizeRef.current, 11)
           } else if (width < 660) {
-            targetFontSize = Math.min(terminalFontSize, 12)
+            targetFontSize = Math.min(terminalFontSizeRef.current, 12)
           }
           if (term.options.fontSize !== targetFontSize) {
             term.options.fontSize = targetFontSize
@@ -1284,6 +1560,10 @@ export default function TerminalPane({
       if (detectionDebounceTimerRef.current) {
         clearTimeout(detectionDebounceTimerRef.current)
       }
+      if (silenceSettlementTimerRef.current) {
+        clearTimeout(silenceSettlementTimerRef.current)
+      }
+      scheduleSilenceRef.current = null
       try {
         scrollDisposable.dispose()
       } catch {
@@ -1328,12 +1608,96 @@ export default function TerminalPane({
           /* ignore */
         }
       }, 400)
+      // Re-sync countdown on wake (wall-clock may have drifted while sleeping)
+      if (waitResumeStateRef.current) {
+        const ws = waitResumeStateRef.current
+        const remaining = Math.max(0, Math.ceil((ws.targetAt - Date.now()) / 1000))
+        setWaitResumeState({ ...ws, remainingSec: remaining })
+      }
     })
     return unsubscribe
   }, [id])
 
+  // Wall-clock drift-proof Wait & Resume countdown engine
+  useEffect(() => {
+    if (!waitResumeState) return
+    const { targetAt, mode, retryCount } = waitResumeState
+
+    const tick = (): void => {
+      const remaining = Math.max(0, Math.ceil((targetAt - Date.now()) / 1000))
+      setWaitResumeState((prev) => (prev ? { ...prev, remainingSec: remaining } : null))
+      if (remaining === 0) {
+        // Execute the resume command
+        const term = termInstanceRef.current
+        if (!term || isPtyExitedRef.current) {
+          setWaitResumeState(null)
+          return
+        }
+        if (mode === 'continue') {
+          window.electron.ipcRenderer.send('pty-write', id, 'continue')
+          setTimeout(() => window.electron.ipcRenderer.send('pty-write', id, '\r'), 60)
+        } else {
+          window.electron.ipcRenderer.send('pty-write', id, '\r')
+        }
+        const attemptData = { at: Date.now(), retryCount, fingerprint: rateLimitPausedRef.current?.message?.slice(0, 60) ?? '', mode }
+        autoResumeAttemptRef.current = attemptData
+        // Set up verification window — if the same error re-appears within 15s, schedule backoff
+        if (autoResumeVerifyTimerRef.current) clearTimeout(autoResumeVerifyTimerRef.current)
+        autoResumeVerifyTimerRef.current = setTimeout(() => {
+          autoResumeVerifyTimerRef.current = null
+          autoResumeAttemptRef.current = null
+          // Quota error persisted through the full verify window — schedule backoff if retries remain
+          if (rateLimitPausedRef.current && retryCount < MAX_AUTO_RESUME_ATTEMPTS - 1) {
+            const nextRetry = retryCount + 1
+            const backoffMs = getNextBackoffMs(nextRetry)
+            const nextTarget = Date.now() + backoffMs
+            setRateLimitPaused((prev) => prev ? { ...prev, retryCount: nextRetry, statusNote: `Auto-retrying (attempt ${nextRetry + 1}/${MAX_AUTO_RESUME_ATTEMPTS}) after ${Math.round(backoffMs / 60000)}m` } : null)
+            setWaitResumeState({ targetAt: nextTarget, totalMs: backoffMs, remainingSec: Math.ceil(backoffMs / 1000), mode, retryCount: nextRetry })
+          } else {
+            setWaitResumeState(null)
+            setRateLimitPaused((prev) => prev ? { ...prev, statusNote: 'Auto-retry limit reached — please switch accounts or retry manually.' } : null)
+          }
+        }, AUTO_RESUME_VERIFY_WINDOW_MS)
+        return
+      }
+    }
+
+    tick()
+    const intervalId = setInterval(tick, 500)
+    // Also re-sync on window focus (timers may drift when hidden)
+    const onFocusSync = (): void => tick()
+    window.addEventListener('focus', onFocusSync)
+    return () => {
+      clearInterval(intervalId)
+      window.removeEventListener('focus', onFocusSync)
+    }
+  }, [waitResumeState?.targetAt, id])
+
+  // Working elapsed timer
+  useEffect(() => {
+    if (effectiveAgentStatus === 'working') {
+      if (!workingStartedAtRef.current) workingStartedAtRef.current = Date.now()
+      const iv = setInterval(() => {
+        setWorkingElapsedSec(Math.floor((Date.now() - (workingStartedAtRef.current ?? Date.now())) / 1000))
+      }, 1000)
+      return () => clearInterval(iv)
+    } else {
+      workingStartedAtRef.current = null
+      setWorkingElapsedSec(0)
+      return undefined
+    }
+  }, [effectiveAgentStatus])
+
   const restartTerminal = (): void => {
+    if (accountMissing) return
     setTerminalError(null)
+    setRateLimitPaused(null)
+    setWaitResumeState(null)
+    if (autoResumeVerifyTimerRef.current) {
+      clearTimeout(autoResumeVerifyTimerRef.current)
+      autoResumeVerifyTimerRef.current = null
+    }
+    autoResumeAttemptRef.current = null
     if (termInstanceRef.current) {
       termInstanceRef.current.clear()
       termInstanceRef.current.write('\x1b[33mRestarting terminal session...\x1b[0m\r\n')
@@ -1347,6 +1711,15 @@ export default function TerminalPane({
   }
 
   const selectAccount = (accId: string | 'all', launchCommand?: string): void => {
+    // Cancel any pending rate-limit wait when user switches accounts
+    setRateLimitPaused(null)
+    setWaitResumeState(null)
+    if (autoResumeVerifyTimerRef.current) {
+      clearTimeout(autoResumeVerifyTimerRef.current)
+      autoResumeVerifyTimerRef.current = null
+    }
+    autoResumeAttemptRef.current = null
+    dismissedRateLimitFingerprintRef.current = ''
     setAccountOverride(true)
     setSelectedAccountId(accId)
     setShowAccountMenu(false)
@@ -1511,28 +1884,160 @@ export default function TerminalPane({
                   ? '#efbc69'
                   : effectiveAgentStatus === 'working'
                     ? '#6dd9b7'
-                    : command
-                      ? '#4caf50'
-                      : '#8baeff',
+                    : effectiveAgentStatus === 'done'
+                      ? '#10b981'
+                      : command
+                        ? '#4caf50'
+                        : '#8baeff',
               boxShadow:
                 effectiveAgentStatus === 'waiting'
                   ? '0 0 10px #efbc69'
                   : effectiveAgentStatus === 'working'
                     ? '0 0 10px #6dd9b7'
-                    : command
-                      ? '0 0 8px rgba(76,175,80,0.6)'
-                      : '0 0 8px rgba(117,157,255,0.6)'
+                    : effectiveAgentStatus === 'done'
+                      ? '0 0 8px rgba(16,185,129,0.75)'
+                      : command
+                        ? '0 0 8px rgba(76,175,80,0.6)'
+                        : '0 0 8px rgba(117,157,255,0.6)'
             }}
             title={
               effectiveAgentStatus === 'waiting'
-                ? 'Blocked on input'
+                ? effectiveWaitingKind === 'selection'
+                  ? 'Waiting on user selection'
+                  : effectiveWaitingKind === 'question'
+                    ? 'Waiting on user answer'
+                    : 'Blocked on approval'
                 : effectiveAgentStatus === 'working'
                   ? 'Working...'
                   : effectiveAgentStatus === 'done'
-                    ? 'Done'
+                    ? 'Completed'
                     : 'Idle'
             }
           />
+          {effectiveAgentStatus === 'working' && !rateLimitPaused && (
+            <div
+              title={`Working${workingElapsedSec >= 2 ? ` · ${workingElapsedSec}s` : '...'}`}
+              style={{
+                fontSize: '9.5px',
+                fontWeight: 600,
+                padding: '1px 5px',
+                borderRadius: '4px',
+                backgroundColor: 'rgba(109, 217, 183, 0.14)',
+                border: '1px solid rgba(109, 217, 183, 0.35)',
+                color: '#6dd9b7',
+                flexShrink: 0,
+                lineHeight: 1.3,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '3px'
+              }}
+            >
+              <Loader2 size={8} className="animate-spin" />
+              {workingElapsedSec >= 2 ? `${workingElapsedSec}s` : 'Working'}
+            </div>
+          )}
+          {rateLimitPaused && waitResumeState && (
+            <div
+              title="Waiting for quota reset"
+              style={{
+                fontSize: '9.5px',
+                fontWeight: 600,
+                padding: '1px 5px',
+                borderRadius: '4px',
+                backgroundColor: 'rgba(255, 152, 0, 0.14)',
+                border: '1px solid rgba(255, 152, 0, 0.35)',
+                color: '#ffb74d',
+                flexShrink: 0,
+                lineHeight: 1.3,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '3px'
+              }}
+            >
+              <Clock size={8} />
+              {formatCountdownDuration(waitResumeState.remainingSec)}
+            </div>
+          )}
+          {effectiveAgentStatus === 'waiting' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                const nextState: AgentDetectionResult = {
+                  status: 'idle',
+                  lastActiveAt: Date.now()
+                }
+                lastReportedStatusRef.current = 'idle'
+                lastReportedQuestionRef.current = undefined
+                setAgentDetection(nextState)
+                dispatch({
+                  type: 'UPDATE_TERMINAL_AGENT_STATE',
+                  id,
+                  agentState: nextState
+                })
+              }}
+              title={effectivePromptQuestion || 'Agent is waiting for user input — click to dismiss'}
+              style={{
+                fontSize: '9.5px',
+                fontWeight: 700,
+                padding: '1px 5px',
+                borderRadius: '4px',
+                backgroundColor:
+                  effectiveWaitingKind === 'selection'
+                    ? 'rgba(167, 139, 250, 0.18)'
+                    : 'rgba(245, 158, 11, 0.18)',
+                border:
+                  effectiveWaitingKind === 'selection'
+                    ? '1px solid rgba(167, 139, 250, 0.45)'
+                    : '1px solid rgba(245, 158, 11, 0.45)',
+                color: effectiveWaitingKind === 'selection' ? '#c4b5fd' : '#fbbf24',
+                cursor: 'pointer',
+                flexShrink: 0,
+                lineHeight: 1.3
+              }}
+            >
+              {effectiveWaitingKind === 'selection'
+                ? '☰ Selection'
+                : effectiveWaitingKind === 'question'
+                  ? '? Question'
+                  : '⚠ Approval'}
+            </button>
+          )}
+          {effectiveAgentStatus === 'done' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                const nextState: AgentDetectionResult = {
+                  status: 'idle',
+                  lastActiveAt: Date.now()
+                }
+                lastReportedStatusRef.current = 'idle'
+                lastReportedQuestionRef.current = undefined
+                setAgentDetection(nextState)
+                dispatch({
+                  type: 'UPDATE_TERMINAL_AGENT_STATE',
+                  id,
+                  agentState: nextState
+                })
+              }}
+              title="Turn completed — click to acknowledge"
+              style={{
+                fontSize: '9.5px',
+                fontWeight: 700,
+                padding: '1px 5px',
+                borderRadius: '4px',
+                backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                border: '1px solid rgba(16, 185, 129, 0.38)',
+                color: '#34d399',
+                cursor: 'pointer',
+                flexShrink: 0,
+                lineHeight: 1.3
+              }}
+            >
+              ✓ Done
+            </button>
+          )}
           {isEditingName ? (
             <input
               type="text"
@@ -2240,10 +2745,13 @@ export default function TerminalPane({
             display: 'flex',
             gap: '4px',
             alignItems: 'center',
-            flexShrink: 0,
+            // Wrap rather than clip: the close button must stay reachable in narrow panes.
+            flexWrap: 'wrap',
+            justifyContent: 'flex-end',
+            marginLeft: 'auto',
+            minWidth: 0,
             position: 'relative'
           }}
-          ref={splitMenuRef}
         >
           {/* Inter-terminal Speak toggle */}
           <button
@@ -2498,7 +3006,7 @@ export default function TerminalPane({
                   }
                   onMouseOut={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
                 >
-                  <RotateCw size={11} color="#ff9aa4" /> Clear Terminal (⌘K)
+                  <RotateCw size={11} color="#ff9aa4" /> Clear Terminal (⌘L)
                 </button>
 
                 <div
@@ -2666,8 +3174,12 @@ export default function TerminalPane({
                     if (termInstanceRef.current) {
                       termInstanceRef.current.selectAll()
                       const text = termInstanceRef.current.getSelection()
-                      navigator.clipboard.writeText(text)
                       termInstanceRef.current.clearSelection()
+                      window.api
+                        .writeClipboardText(text)
+                        .catch(() => navigator.clipboard.writeText(text).catch(() => {}))
+                      setPasteFeedback({ text: 'Copied!', success: true })
+                      setTimeout(() => setPasteFeedback(null), 1500)
                     }
                   }}
                   style={{
@@ -2791,6 +3303,19 @@ export default function TerminalPane({
                     onMouseOut={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
                   >
                     <Columns2 size={11} color="#4da6ff" /> Open AI Chat Beside (1-Screen Split)
+                  </button>
+                )}
+                {onMoveWindow && (
+                  <button
+                    type="button"
+                    className="pane-menu-item"
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      onMoveWindow()
+                    }}
+                  >
+                    <ExternalLink size={11} />{' '}
+                    {isMainWindow ? 'Move to New Window' : 'Move Back to Main Window'}
                   </button>
                 )}
                 {onDock && (
@@ -3075,6 +3600,7 @@ export default function TerminalPane({
           )}
 
           {/* In-Pane Split Button (Right/Below unified) */}
+          <div style={{ position: 'relative' }} ref={splitMenuRef}>
           {(onSplitRight || onSplitDown) && (
             <button
               ref={splitButtonRef}
@@ -3111,6 +3637,7 @@ export default function TerminalPane({
               <ChevronDown size={9} />
             </button>
           )}
+          </div>
 
           {/* Split Dropdown Popup */}
           {showSplitMenu &&
@@ -3716,7 +4243,11 @@ export default function TerminalPane({
               }}
             />
             <span style={{ fontWeight: 700, color: '#efbc69', flexShrink: 0, fontSize: '12.5px' }}>
-              Waiting on Input:
+              {effectiveWaitingKind === 'selection'
+                ? 'Selection Needed:'
+                : effectiveWaitingKind === 'question'
+                  ? 'Question for You:'
+                  : 'Waiting on Input:'}
             </span>
             <span
               style={{
@@ -3735,7 +4266,7 @@ export default function TerminalPane({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-            {(autoApprove || autoEnter) && (
+            {effectiveWaitingKind === 'approval' && (autoApprove || autoEnter) && (
               <span
                 style={{
                   fontSize: '11.5px',
@@ -3758,159 +4289,393 @@ export default function TerminalPane({
                 <span>{autoEnter ? 'Auto-entering...' : 'Auto-approving...'}</span>
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => executeApproval(false)}
-              title="Send 'y' and Enter to approve (Instant execution)"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '4px 12px',
-                backgroundColor: '#10b981',
-                border: 'none',
-                color: '#000',
-                borderRadius: '5px',
-                fontSize: '12px',
-                fontWeight: 700,
-                cursor: 'pointer',
-                boxShadow: '0 2px 8px rgba(16, 185, 129, 0.35)'
-              }}
-            >
-              ✓ Approve (y)
-            </button>
-            <button
-              type="button"
-              onClick={() => executeEnter(false)}
-              title="Send Enter (↵) to accept default or confirm prompt"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '4px 12px',
-                backgroundColor: 'rgba(56, 189, 248, 0.2)',
-                border: '1px solid rgba(56, 189, 248, 0.5)',
-                color: '#38bdf8',
-                borderRadius: '5px',
-                fontSize: '12px',
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
-            >
-              ↵ Enter
-            </button>
-            <button
-              type="button"
-              onClick={() => executeDeny()}
-              title="Send 'n' and Enter to deny"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '4px 12px',
-                backgroundColor: 'rgba(239, 68, 68, 0.2)',
-                border: '1px solid rgba(239, 68, 68, 0.5)',
-                color: '#ef4444',
-                borderRadius: '5px',
-                fontSize: '12px',
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
-            >
-              ✕ Deny (n)
-            </button>
+            {effectiveWaitingKind === 'approval' && (
+              <button
+                type="button"
+                onClick={() => executeApproval(false)}
+                title="Send 'y' and Enter to approve (Instant execution)"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '4px 12px',
+                  backgroundColor: '#10b981',
+                  border: 'none',
+                  color: '#000',
+                  borderRadius: '5px',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  boxShadow: '0 2px 8px rgba(16, 185, 129, 0.35)'
+                }}
+              >
+                ✓ Approve (y)
+              </button>
+            )}
+            {effectiveWaitingKind !== 'question' && (
+              <button
+                type="button"
+                onClick={() => executeEnter(false)}
+                title="Send Enter (↵) to accept default or confirm selection"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '4px 12px',
+                  backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                  border: '1px solid rgba(56, 189, 248, 0.5)',
+                  color: '#38bdf8',
+                  borderRadius: '5px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                ↵ Enter
+              </button>
+            )}
+            {effectiveWaitingKind === 'approval' ? (
+              <button
+                type="button"
+                onClick={() => executeDeny()}
+                title="Send 'n' and Enter to deny"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '4px 12px',
+                  backgroundColor: 'rgba(239, 68, 68, 0.2)',
+                  border: '1px solid rgba(239, 68, 68, 0.5)',
+                  color: '#ef4444',
+                  borderRadius: '5px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                ✕ Deny (n)
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextState: AgentDetectionResult = {
+                    status: 'idle',
+                    lastActiveAt: Date.now()
+                  }
+                  lastReportedStatusRef.current = 'idle'
+                  lastReportedQuestionRef.current = undefined
+                  setAgentDetection(nextState)
+                  dispatch({
+                    type: 'UPDATE_TERMINAL_AGENT_STATE',
+                    id,
+                    agentState: nextState
+                  })
+                  termInstanceRef.current?.focus()
+                }}
+                title="Focus terminal to type your answer or selection"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '4px 12px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.08)',
+                  border: '1px solid rgba(255, 255, 255, 0.2)',
+                  color: '#e2e8f0',
+                  borderRadius: '5px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Reply in Terminal
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {/* Rate Limit Pause Banner ("A limit pauses. You choose.") */}
+      {/* Rate Limit Pause Banner — full state machine: idle-paused / counting-down */}
       {rateLimitPaused && (
         <div
           style={{
-            backgroundColor: 'rgba(255, 152, 0, 0.15)',
+            backgroundColor: 'rgba(255, 152, 0, 0.12)',
             borderBottom: '1px solid rgba(255, 152, 0, 0.4)',
             padding: '8px 12px',
             display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
+            flexDirection: 'column',
+            gap: '6px',
             color: '#ffb74d',
             fontSize: '12px',
             backdropFilter: 'blur(8px)',
             zIndex: 10
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-            <AlertCircle size={16} color="#ff9800" style={{ flexShrink: 0 }} />
-            <span style={{ fontWeight: 600, color: '#fff' }}>Limit Paused:</span>
-            <span
-              style={{
-                textOverflow: 'ellipsis',
-                overflow: 'hidden',
-                whiteSpace: 'nowrap',
-                maxWidth: '320px',
-                color: '#ffcc80'
-              }}
-            >
-              {rateLimitPaused.message || 'Rate limit reached on this account.'}
-            </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-            <button
-              onClick={() => performLeanHandoffAndSwitch()}
-              disabled={isHandoffRunning}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '4px 10px',
-                background: 'linear-gradient(135deg, #5579db, #3e5fb6)',
-                color: '#fff',
-                border: 'none',
-                borderRadius: '5px',
-                fontSize: '11px',
-                fontWeight: 600,
-                cursor: isHandoffRunning ? 'wait' : 'pointer',
-                boxShadow: '0 2px 8px rgba(0, 122, 204, 0.4)'
-              }}
-              title="Capture git state out-of-band and switch to another configured account with lean context (~500 tokens)"
-            >
-              <span>📦</span>
-              <span>
-                {isHandoffRunning ? 'Transferring...' : 'Lean Handoff & Switch (~500 tokens)'}
+          {/* Top row: icon + message + dismiss */}
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+            <AlertCircle size={15} color="#ff9800" style={{ flexShrink: 0, marginTop: '1px' }} />
+            <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+              <span style={{ fontWeight: 600, color: '#fff' }}>Limit Paused: </span>
+              <span
+                style={{ color: '#ffcc80', wordBreak: 'break-word', whiteSpace: 'normal' }}
+                title={rateLimitPaused.message}
+              >
+                {rateLimitPaused.message || 'Rate limit reached on this account.'}
               </span>
-            </button>
+              {(rateLimitPaused as { statusNote?: string }).statusNote && (
+                <div style={{ fontSize: '10px', color: '#ffa726', marginTop: '2px' }}>
+                  {(rateLimitPaused as { statusNote?: string }).statusNote}
+                </div>
+              )}
+            </div>
             <button
               onClick={() => {
+                dismissedRateLimitFingerprintRef.current =
+                  (rateLimitPaused as { fingerprint?: string }).fingerprint ?? ''
                 setRateLimitPaused(null)
-                window.electron.ipcRenderer.send('pty-write', id, '\r')
+                setWaitResumeState(null)
+                if (autoResumeVerifyTimerRef.current) {
+                  clearTimeout(autoResumeVerifyTimerRef.current)
+                  autoResumeVerifyTimerRef.current = null
+                }
               }}
-              style={{
-                padding: '4px 8px',
-                background: 'rgba(255, 255, 255, 0.08)',
-                color: '#ddd',
-                border: '1px solid rgba(255, 255, 255, 0.15)',
-                borderRadius: '5px',
-                fontSize: '11px',
-                cursor: 'pointer'
-              }}
-            >
-              Wait & Resume
-            </button>
-            <button
-              onClick={() => setRateLimitPaused(null)}
               style={{
                 background: 'transparent',
                 border: 'none',
                 color: '#888',
                 cursor: 'pointer',
                 padding: '2px',
-                display: 'flex'
+                display: 'flex',
+                flexShrink: 0
               }}
               title="Dismiss"
             >
               <X size={14} />
             </button>
+          </div>
+
+          {/* Bottom row: action buttons */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            {!waitResumeState ? (
+              <>
+                {/* Lean Handoff always available */}
+                <button
+                  onClick={() => performLeanHandoffAndSwitch()}
+                  disabled={isHandoffRunning}
+                  style={{
+                    padding: '3px 10px',
+                    background: 'linear-gradient(135deg,#5579db,#3e5fb6)',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '5px',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    cursor: isHandoffRunning ? 'wait' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px'
+                  }}
+                  title="Lean Handoff & Switch (~500 tokens)"
+                >
+                  <span>📦</span>
+                  <span>{isHandoffRunning ? 'Transferring...' : 'Lean Handoff & Switch'}</span>
+                </button>
+
+                {/* Wait & Resume: show parsed time pill or preset pills */}
+                {(rateLimitPaused as { suggestedWaitMs?: number | null }).suggestedWaitMs != null ? (
+                  <button
+                    onClick={() => {
+                      const rl = rateLimitPaused as {
+                        suggestedWaitMs?: number | null
+                        resumeMode?: ResumeCommandMode
+                        retryCount?: number
+                      }
+                      const ms = rl.suggestedWaitMs!
+                      setWaitResumeState({
+                        targetAt: Date.now() + ms,
+                        totalMs: ms,
+                        remainingSec: Math.ceil(ms / 1000),
+                        mode: rl.resumeMode ?? 'continue',
+                        retryCount: rl.retryCount ?? 0
+                      })
+                    }}
+                    style={{
+                      padding: '3px 8px',
+                      background: 'rgba(255, 152, 0, 0.2)',
+                      border: '1px solid rgba(255,152,0,0.5)',
+                      color: '#ffb74d',
+                      borderRadius: '5px',
+                      fontSize: '11px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px'
+                    }}
+                  >
+                    <Clock size={11} />
+                    Wait & Resume (
+                    {formatCountdownDuration(
+                      Math.ceil(
+                        ((rateLimitPaused as { suggestedWaitMs?: number | null }).suggestedWaitMs ??
+                          0) / 1000
+                      )
+                    )}
+                    )
+                  </button>
+                ) : (
+                  <>
+                    {[
+                      { label: '1m', ms: 60_000 },
+                      { label: '5m', ms: 300_000 },
+                      { label: '15m', ms: 900_000 },
+                      { label: '30m', ms: 1_800_000 }
+                    ].map(({ label, ms }) => (
+                      <button
+                        key={label}
+                        onClick={() => {
+                          const rl = rateLimitPaused as {
+                            resumeMode?: ResumeCommandMode
+                            retryCount?: number
+                          }
+                          setWaitResumeState({
+                            targetAt: Date.now() + ms,
+                            totalMs: ms,
+                            remainingSec: Math.ceil(ms / 1000),
+                            mode: rl.resumeMode ?? 'continue',
+                            retryCount: rl.retryCount ?? 0
+                          })
+                        }}
+                        style={{
+                          padding: '3px 7px',
+                          background: 'rgba(255,152,0,0.15)',
+                          border: '1px solid rgba(255,152,0,0.4)',
+                          color: '#ffb74d',
+                          borderRadius: '4px',
+                          fontSize: '11px',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <button
+                      onClick={() => {
+                        window.electron.ipcRenderer.send('pty-write', id, '\r')
+                        setRateLimitPaused(null)
+                      }}
+                      style={{
+                        padding: '3px 8px',
+                        background: 'rgba(255,255,255,0.08)',
+                        border: '1px solid rgba(255,255,255,0.15)',
+                        color: '#ddd',
+                        borderRadius: '5px',
+                        fontSize: '11px',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Resume Now
+                    </button>
+                  </>
+                )}
+              </>
+            ) : (
+              /* Counting-down state */
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    color: '#ffb74d',
+                    fontVariantNumeric: 'tabular-nums',
+                    fontWeight: 600,
+                    fontSize: '13px'
+                  }}
+                >
+                  <Clock size={13} />
+                  Auto-resuming in {formatCountdownDuration(waitResumeState.remainingSec)}
+                </div>
+                <button
+                  onClick={() => {
+                    setWaitResumeState((prev) =>
+                      prev
+                        ? { ...prev, mode: prev.mode === 'continue' ? 'enter' : 'continue' }
+                        : null
+                    )
+                  }}
+                  style={{
+                    padding: '2px 7px',
+                    background: 'rgba(255,255,255,0.08)',
+                    border: '1px solid rgba(255,255,255,0.15)',
+                    color: '#ccc',
+                    borderRadius: '4px',
+                    fontSize: '10px',
+                    cursor: 'pointer'
+                  }}
+                  title="Toggle resume command"
+                >
+                  On resume: {waitResumeState.mode === 'continue' ? 'continue ↵' : 'Enter ↵'}
+                </button>
+                <button
+                  onClick={() => {
+                    window.electron.ipcRenderer.send('pty-write', id, '\r')
+                    setRateLimitPaused(null)
+                    setWaitResumeState(null)
+                    if (autoResumeVerifyTimerRef.current) {
+                      clearTimeout(autoResumeVerifyTimerRef.current)
+                      autoResumeVerifyTimerRef.current = null
+                    }
+                  }}
+                  style={{
+                    padding: '2px 7px',
+                    background: 'rgba(16,185,129,0.15)',
+                    border: '1px solid rgba(16,185,129,0.4)',
+                    color: '#34d399',
+                    borderRadius: '4px',
+                    fontSize: '10px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Resume Now
+                </button>
+                <button
+                  onClick={() => setWaitResumeState(null)}
+                  style={{
+                    padding: '2px 7px',
+                    background: 'rgba(255,255,255,0.05)',
+                    border: '1px solid rgba(255,255,255,0.1)',
+                    color: '#888',
+                    borderRadius: '4px',
+                    fontSize: '10px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Cancel Wait
+                </button>
+                {/* Lean Handoff also available during countdown */}
+                <button
+                  onClick={() => performLeanHandoffAndSwitch()}
+                  disabled={isHandoffRunning}
+                  style={{
+                    padding: '2px 8px',
+                    background: 'linear-gradient(135deg,#5579db,#3e5fb6)',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    fontSize: '10px',
+                    fontWeight: 600,
+                    cursor: isHandoffRunning ? 'wait' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '3px'
+                  }}
+                >
+                  <span>📦</span>
+                  <span>{isHandoffRunning ? 'Transferring...' : 'Lean Handoff'}</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -3940,7 +4705,7 @@ export default function TerminalPane({
           e.preventDefault()
           setContextMenu({ x: e.clientX, y: e.clientY })
         }}
-        style={{ flexGrow: 1, overflow: 'hidden', padding: '6px', cursor: 'text' }}
+        style={{ flexGrow: 1, overflow: 'hidden', padding: '8px 10px', cursor: 'text' }}
       />
       {isScrolledUp && (
         <button

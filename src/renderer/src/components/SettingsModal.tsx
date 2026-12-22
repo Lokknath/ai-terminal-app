@@ -1404,6 +1404,73 @@ export default function SettingsModal({
                 </div>
               )}
 
+              {/* Duplicate CLI auth / profile clash warning */}
+              {(() => {
+                const emailGroups = new Map<string, string[]>()
+                const dirGroups = new Map<string, string[]>()
+                for (const acc of accounts) {
+                  const st = accountStatuses[acc.id]?.cliAuth
+                  const cliEmail = st?.email?.trim().toLowerCase()
+                  if (
+                    st?.loggedIn &&
+                    cliEmail &&
+                    cliEmail.includes('@') &&
+                    !cliEmail.endsWith('(active)')
+                  ) {
+                    const key = `${acc.providerId}:${cliEmail}`
+                    emailGroups.set(key, [...(emailGroups.get(key) || []), acc.name])
+                  }
+                  const cfgDir = (st?.configDir || acc.cliConfigDir || '').trim().toLowerCase()
+                  if (cfgDir) {
+                    const key = `${acc.providerId}:${cfgDir}`
+                    dirGroups.set(key, [...(dirGroups.get(key) || []), acc.name])
+                  }
+                }
+                const clashes: string[] = []
+                for (const [key, names] of emailGroups.entries()) {
+                  if (names.length > 1) {
+                    const email = key.split(':').slice(1).join(':')
+                    clashes.push(
+                      `${names.join(' and ')} are both authenticated as ${email} in their CLI profiles. Run /logout then /login in one account's terminal with a different account.`
+                    )
+                  }
+                }
+                for (const [key, names] of dirGroups.entries()) {
+                  if (names.length > 1) {
+                    const dir = key.split(':').slice(1).join(':')
+                    clashes.push(
+                      `${names.join(' and ')} point to the same CLI profile directory (${dir}). Edit one account to use a unique directory.`
+                    )
+                  }
+                }
+                if (clashes.length === 0) return null
+                return (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: '10px 12px',
+                      marginBottom: '10px',
+                      borderRadius: '8px',
+                      backgroundColor: 'rgba(255, 183, 77, 0.1)',
+                      border: '1px solid rgba(255, 183, 77, 0.35)',
+                      color: '#ffd599',
+                      fontSize: '12px',
+                      lineHeight: 1.45,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '4px'
+                    }}
+                  >
+                    <strong style={{ color: '#ffb74d', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <AlertCircle size={14} /> Account Clash Detected
+                    </strong>
+                    {clashes.map((msg, idx) => (
+                      <span key={idx}>{msg}</span>
+                    ))}
+                  </div>
+                )
+              })()}
+
               {/* Accounts List */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 {filteredAccounts.map((acc) => {
@@ -1764,7 +1831,7 @@ export default function SettingsModal({
                           aria-label={`Confirm removal of ${acc.name}`}
                         >
                           <span>
-                            Remove {acc.name} from Nexus? Its saved browser session may still remain
+                            Remove {acc.name} from Nexus? Its sign-in files are deleted; chat history stays
                             on this device.
                           </span>
                           <button onClick={() => setPendingDeleteId(null)}>Cancel</button>

@@ -49,8 +49,29 @@ export default function StatusBar({
     () => state.terminals.filter((t) => t.agentState?.status === 'waiting'),
     [state.terminals]
   )
+  const waitingBadgeLabel = useMemo(() => {
+    const count = waitingTerminals.length
+    if (count === 0) return ''
+    const approval = waitingTerminals.filter(
+      (t) => (t.agentState?.waitingKind || 'approval') === 'approval'
+    ).length
+    const selection = waitingTerminals.filter(
+      (t) => t.agentState?.waitingKind === 'selection'
+    ).length
+    const question = waitingTerminals.filter(
+      (t) => t.agentState?.waitingKind === 'question'
+    ).length
+    if (approval === count) return `${count} Blocked`
+    if (selection === count) return `${count} Selection`
+    if (question === count) return `${count} Question`
+    return `${count} Needs Input`
+  }, [waitingTerminals])
   const workingTerminals = useMemo(
     () => state.terminals.filter((t) => t.agentState?.status === 'working'),
+    [state.terminals]
+  )
+  const doneTerminals = useMemo(
+    () => state.terminals.filter((t) => t.agentState?.status === 'done'),
     [state.terminals]
   )
 
@@ -73,6 +94,18 @@ export default function StatusBar({
       const currentIndex = waitingTerminals.findIndex((t) => t.id === state.activeSessionId)
       const nextIndex = (currentIndex + 1) % waitingTerminals.length
       const targetId = waitingTerminals[nextIndex].id
+      dispatch({ type: 'SET_MODE', mode: 'code' })
+      dispatch({ type: 'UNDOCK_SESSION', id: targetId })
+      dispatch({ type: 'SET_ACTIVE_SESSION', id: targetId })
+      dispatch({ type: 'SET_FOCUS_SESSION', id: targetId })
+    }
+  }
+
+  const handleJumpToDone = (): void => {
+    if (doneTerminals.length > 0) {
+      const currentIndex = doneTerminals.findIndex((t) => t.id === state.activeSessionId)
+      const nextIndex = (currentIndex + 1) % doneTerminals.length
+      const targetId = doneTerminals[nextIndex].id
       dispatch({ type: 'SET_MODE', mode: 'code' })
       dispatch({ type: 'UNDOCK_SESSION', id: targetId })
       dispatch({ type: 'SET_ACTIVE_SESSION', id: targetId })
@@ -156,7 +189,7 @@ export default function StatusBar({
           </span>
         </button>
 
-        {waitingTerminals.length > 0 ? (
+        {waitingTerminals.length > 0 && (
           <button
             type="button"
             className="status-bar-item status-bar-pill is-waiting animate-pulse"
@@ -177,12 +210,13 @@ export default function StatusBar({
             }}
           >
             <AlertCircle size={12} color="#f59e0b" />
-            <span>{waitingTerminals.length} Blocked</span>
+            <span>{waitingBadgeLabel}</span>
           </button>
-        ) : workingTerminals.length > 0 ? (
+        )}
+        {workingTerminals.length > 0 && (
           <div
             className="status-bar-item status-bar-pill is-working"
-            title={`${workingTerminals.length} agent(s) actively working.`}
+            title={`${workingTerminals.length} session(s) actively working.`}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -199,10 +233,37 @@ export default function StatusBar({
             <Loader2 size={12} className="animate-spin" color="#10b981" />
             <span>{workingTerminals.length} Working</span>
           </div>
-        ) : (
+        )}
+        {doneTerminals.length > 0 && (
+          <button
+            type="button"
+            className="status-bar-item status-bar-pill is-done"
+            onClick={handleJumpToDone}
+            title={`${doneTerminals.length} session(s) completed. Click to jump.`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '3px 8px',
+              borderRadius: '5px',
+              backgroundColor: 'rgba(16, 185, 129, 0.1)',
+              border: '1px solid rgba(52, 211, 153, 0.3)',
+              color: '#34d399',
+              cursor: 'pointer',
+              fontSize: '11px',
+              fontWeight: 500
+            }}
+          >
+            <Check size={11} color="#34d399" />
+            <span>{doneTerminals.length} Done</span>
+          </button>
+        )}
+        {waitingTerminals.length === 0 &&
+          workingTerminals.length === 0 &&
+          doneTerminals.length === 0 && (
           <div
             className="status-bar-item status-bar-pill is-idle"
-            title="All agents idle"
+            title="All sessions idle"
             style={{
               display: 'flex',
               alignItems: 'center',

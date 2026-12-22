@@ -6,8 +6,42 @@ export interface ParsedCurl {
   cookies?: string
 }
 
+function decodeAnsiCQuoted(raw: string): string {
+  return raw.replace(/\\([abfnrtv\\'"?]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})/g, (_m, seq: string) => {
+    switch (seq[0]) {
+      case 'a':
+        return '\x07'
+      case 'b':
+        return '\b'
+      case 'f':
+        return '\f'
+      case 'n':
+        return '\n'
+      case 'r':
+        return '\r'
+      case 't':
+        return '\t'
+      case 'v':
+        return '\v'
+      case '\\':
+        return '\\'
+      case "'":
+        return "'"
+      case '"':
+        return '"'
+      case '?':
+        return '?'
+      case 'x':
+      case 'u':
+        return String.fromCharCode(parseInt(seq.slice(1), 16))
+      default:
+        return seq
+    }
+  })
+}
+
 /**
- * Tokenize a command-line string respecting single and double quotes and escaped characters.
+ * Tokenize a command-line string respecting single, double, and ANSI-C ($'...') quotes.
  */
 function tokenizeArgs(cmd: string): string[] {
   // Normalize escaped newlines (e.g. trailing backslash on line continuation)
@@ -16,10 +50,32 @@ function tokenizeArgs(cmd: string): string[] {
   let current = ''
   let inSingleQuote = false
   let inDoubleQuote = false
+  let inAnsiCQuote = false
   let escapeNext = false
 
   for (let i = 0; i < normalized.length; i++) {
     const char = normalized[i]
+
+    if (inAnsiCQuote) {
+      if (char === '\\' && i + 1 < normalized.length) {
+        const rest = normalized.slice(i)
+        const hexOrUni = rest.match(/^\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})/)
+        if (hexOrUni) {
+          current += decodeAnsiCQuoted(hexOrUni[0])
+          i += hexOrUni[0].length - 1
+          continue
+        }
+        current += decodeAnsiCQuoted(`\\${normalized[i + 1]}`)
+        i++
+        continue
+      }
+      if (char === "'") {
+        inAnsiCQuote = false
+        continue
+      }
+      current += char
+      continue
+    }
 
     if (escapeNext) {
       current += char
@@ -29,6 +85,17 @@ function tokenizeArgs(cmd: string): string[] {
 
     if (char === '\\' && !inSingleQuote) {
       escapeNext = true
+      continue
+    }
+
+    if (
+      char === '$' &&
+      !inSingleQuote &&
+      !inDoubleQuote &&
+      normalized[i + 1] === "'"
+    ) {
+      inAnsiCQuote = true
+      i++
       continue
     }
 
@@ -222,7 +289,14 @@ export function parseCurlCommand(rawCmd: string): ParsedCurl {
       token === '--data-urlencode'
     ) {
       if (i + 1 < tokens.length) {
-        const dataVal = tokens[++i]
+        let dataVal = tokens[++i]
+        if (token === '--data-urlencode') {
+          const eqIdx = dataVal.indexOf('=')
+          dataVal =
+            eqIdx >= 0
+              ? `${encodeURIComponent(dataVal.slice(0, eqIdx))}=${encodeURIComponent(dataVal.slice(eqIdx + 1))}`
+              : encodeURIComponent(dataVal)
+        }
         body = body ? `${body}&${dataVal}` : dataVal
         if (!method) method = 'POST'
       }
@@ -234,11 +308,27 @@ export function parseCurlCommand(rawCmd: string): ParsedCurl {
       if (!method) method = 'POST'
       continue
     }
-    if (token.startsWith('--data=') || token.startsWith('--data-raw=')) {
+    if (token.startsWith('--data=') || token.startsWith('--data-raw=') || token.startsWith('--data-binary=')) {
       const eqIdx = token.indexOf('=')
       const dataVal = token.slice(eqIdx + 1).replace(/^['"]|['"]$/g, '')
       body = body ? `${body}&${dataVal}` : dataVal
       if (!method) method = 'POST'
+      continue
+    }
+
+    // Multipart form: -F, --form, --form-string
+    if (token === '-F' || token === '--form' || token === '--form-string') {
+      if (i + 1 < tokens.length) {
+        const part = tokens[++i]
+        body = body ? `${body}\n${part}` : part
+        if (!method) method = 'POST'
+      }
+      continue
+    }
+
+    // GET query mode: -G, --get
+    if (token === '-G' || token === '--get') {
+      method = 'GET'
       continue
     }
 
@@ -325,6 +415,21 @@ export function parseCurlCommand(rawCmd: string): ParsedCurl {
     method = body ? 'POST' : 'GET'
   }
 
+  // If -G / --get was used with -d data, append data as query string parameters
+  if (method === 'GET' && body && url) {
+    try {
+      const parsedUrl = new URL(url)
+      const params = new URLSearchParams(body)
+      for (const [k, v] of params.entries()) {
+        parsedUrl.searchParams.append(k, v)
+      }
+      url = parsedUrl.toString()
+      body = ''
+    } catch {
+      // keep raw url/body if URL parsing fails
+    }
+  }
+
   return {
     url,
     method,
@@ -335,12 +440,87 @@ export function parseCurlCommand(rawCmd: string): ParsedCurl {
 }
 
 /**
+ * Parse either a raw cURL command or an Axios/fetch JS snippet into a structured request.
+ */
+export function parseApiImport(rawInput: string): ParsedCurl {
+  const trimmed = rawInput.trim()
+  if (/^(?:curl|\/[^\s]*\/curl)\b/i.test(trimmed) || !/\b(?:axios|fetch)\s*[(.]/i.test(trimmed)) {
+    return parseCurlCommand(trimmed)
+  }
+
+  // Support axios.get/post/put/patch/delete(url, ...) or axios({ method, url, headers, data }) or fetch(url, { ... })
+  let method = ''
+  let url = ''
+  const headers: Record<string, string> = {}
+  let body = ''
+
+  const shorthandMatch = trimmed.match(
+    /\baxios\.(get|post|put|patch|delete|head|options)\s*\(\s*(['"`])((?:\\.|(?!\2).)+)\2/i
+  )
+  const fetchMatch = trimmed.match(/\bfetch\s*\(\s*(['"`])((?:\\.|(?!\1).)+)\1/i)
+  if (shorthandMatch) {
+    method = shorthandMatch[1].toUpperCase()
+    url = shorthandMatch[3]
+  } else if (fetchMatch) {
+    url = fetchMatch[2]
+  }
+
+  if (!url) {
+    const urlProp = trimmed.match(/\burl\s*:\s*(['"`])((?:\\.|(?!\1).)+)\1/)
+    if (urlProp) url = urlProp[2]
+  }
+
+  if (!method) {
+    const methodProp = trimmed.match(/\bmethod\s*:\s*(['"`])([a-zA-Z]+)\1/)
+    if (methodProp) method = methodProp[2].toUpperCase()
+  }
+
+  const headersBlock = trimmed.match(/\bheaders\s*:\s*\{([\s\S]*?)\}/)
+  if (headersBlock) {
+    const pairs = headersBlock[1].matchAll(
+      /(?:(['"])((?:\\.|(?!\1).)+)\1|([A-Za-z0-9_-]+))\s*:\s*(['"])((?:\\.|(?!\4).)*)\4/g
+    )
+    for (const m of pairs) {
+      const k = (m[2] || m[3] || '').trim()
+      const v = m[5] || ''
+      if (k) headers[k] = v
+    }
+  }
+
+  const dataProp = trimmed.match(/\b(?:data|body)\s*:\s*(\{[\s\S]*?\}|\[[\s\S]*?\]|(['"`])(?:\\.|(?!\2)[\s\S])*\2)/)
+  if (dataProp) {
+    const rawData = dataProp[1].trim()
+    if (rawData.startsWith("'") || rawData.startsWith('"') || rawData.startsWith('`')) {
+      try {
+        body = rawData.startsWith('"') ? JSON.parse(rawData) : rawData.slice(1, -1)
+      } catch {
+        body = rawData.slice(1, -1)
+      }
+    } else {
+      try {
+        // Normalize simple unquoted JS object keys or single-quoted strings when valid JSON-like
+        JSON.parse(rawData)
+        body = rawData
+      } catch {
+        body = rawData
+      }
+    }
+  }
+
+  if (!method) {
+    method = body ? 'POST' : 'GET'
+  }
+
+  return { url, method, headers, body }
+}
+
+/**
  * Generate formatted, clean Axios JavaScript/TypeScript code from ParsedCurl.
  */
 export function curlToAxios(parsed: ParsedCurl): string {
   const method = (parsed.method || 'GET').toLowerCase()
   const hasHeaders = Object.keys(parsed.headers).length > 0
-  const hasBody = Boolean(parsed.body)
+  const hasBody = Boolean(parsed.body) && method !== 'get' && method !== 'head'
 
   const headerLines = hasHeaders
     ? Object.entries(parsed.headers)
@@ -363,8 +543,8 @@ export function curlToAxios(parsed: ParsedCurl): string {
   code += `async function executeRequest() {\n`
   code += `  try {\n`
   code += `    const response = await axios({\n`
-  code += `      method: '${method}',\n`
-  code += `      url: '${parsed.url}',\n`
+  code += `      method: ${JSON.stringify(method)},\n`
+  code += `      url: ${JSON.stringify(parsed.url)},\n`
 
   if (hasHeaders) {
     code += `      headers: {\n${headerLines}\n      },\n`
@@ -398,7 +578,7 @@ export function axiosToCurl(opts: {
   body?: string
 }): string {
   const method = (opts.method || 'GET').toUpperCase()
-  let curl = `curl '${opts.url}'`
+  let curl = `curl '${opts.url.replace(/'/g, "'\\''")}'`
 
   if (method !== 'GET') {
     curl += ` \\\n  -X ${method}`
@@ -436,8 +616,8 @@ export function curlToFetch(parsed: ParsedCurl): string {
         .join(',\n')
     : ''
 
-  let code = `const response = await fetch('${parsed.url}', {\n`
-  code += `  method: '${method}',\n`
+  let code = `const response = await fetch(${JSON.stringify(parsed.url)}, {\n`
+  code += `  method: ${JSON.stringify(method)},\n`
 
   if (hasHeaders) {
     code += `  headers: {\n${headerLines}\n  },\n`
@@ -448,8 +628,11 @@ export function curlToFetch(parsed: ParsedCurl): string {
   }
 
   code += `})\n`
-  code += `const data = await response.json()\n`
-  code += `console.log(data)`
+  code += `const contentType = response.headers.get('content-type') || ''\n`
+  code += `const data = contentType.includes('application/json')\n`
+  code += `  ? await response.json()\n`
+  code += `  : await response.text()\n`
+  code += `console.log(response.status, data)`
 
   return code
 }

@@ -56,7 +56,9 @@ export default function AgentSidebar({
   const [tab, setTab] = useState<SidebarTab>('sessions')
   const [loadError, setLoadError] = useState<string | null>(null)
   const [retryKey, setRetryKey] = useState(0)
-  const [authStatus, setAuthStatus] = useState<Record<string, 'verified' | 'profile' | 'none'>>({})
+  const [authStatus, setAuthStatus] = useState<
+    Record<string, { state: 'verified' | 'profile' | 'none'; email?: string }>
+  >({})
   const [broadcastCmd, setBroadcastCmd] = useState('')
   const [broadcastFeedback, setBroadcastFeedback] = useState<string | null>(null)
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null)
@@ -116,9 +118,9 @@ export default function AgentSidebar({
               ? 'profile'
               : 'verified'
             : 'none'
-          return [account.id, status] as const
+          return [account.id, { state: status, email: auth.email }] as const
         } catch {
-          return [account.id, 'none'] as const
+          return [account.id, { state: 'none' as const }] as const
         }
       })
     ).then((entries) => {
@@ -940,12 +942,22 @@ export default function AgentSidebar({
                                   fontSize: '10px',
                                   padding: '1px 6px',
                                   borderRadius: '3px',
-                                  backgroundColor: 'rgba(245, 158, 11, 0.25)',
-                                  color: '#f59e0b',
+                                  backgroundColor:
+                                    session.agentState?.waitingKind === 'selection'
+                                      ? 'rgba(167, 139, 250, 0.22)'
+                                      : 'rgba(245, 158, 11, 0.25)',
+                                  color:
+                                    session.agentState?.waitingKind === 'selection'
+                                      ? '#c4b5fd'
+                                      : '#f59e0b',
                                   fontWeight: 700
                                 }}
                               >
-                                Blocked
+                                {session.agentState?.waitingKind === 'selection'
+                                  ? 'Selection'
+                                  : session.agentState?.waitingKind === 'question'
+                                    ? 'Question'
+                                    : 'Blocked'}
                               </span>
                             ) : isWorking ? (
                               <span
@@ -1018,75 +1030,81 @@ export default function AgentSidebar({
                               {question}
                             </div>
                             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleApproveTerminal(session.id)
-                                }}
-                                title="Send 'y' to approve prompt"
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  padding: '3px 8px',
-                                  borderRadius: '4px',
-                                  backgroundColor: '#10b981',
-                                  border: 'none',
-                                  color: '#fff',
-                                  fontSize: '11px',
-                                  fontWeight: 600,
-                                  cursor: 'pointer'
-                                }}
-                              >
-                                ✓ Allow (y)
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleEnterTerminal(session.id)
-                                }}
-                                title="Send Enter (↵) to confirm prompt"
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  padding: '3px 8px',
-                                  borderRadius: '4px',
-                                  backgroundColor: 'rgba(56, 189, 248, 0.2)',
-                                  border: '1px solid rgba(56, 189, 248, 0.5)',
-                                  color: '#38bdf8',
-                                  fontSize: '11px',
-                                  fontWeight: 600,
-                                  cursor: 'pointer'
-                                }}
-                              >
-                                ↵ Enter
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleDenyTerminal(session.id)
-                                }}
-                                title="Send 'n' to reject prompt"
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  padding: '3px 8px',
-                                  borderRadius: '4px',
-                                  backgroundColor: 'rgba(239, 68, 68, 0.25)',
-                                  border: '1px solid rgba(239, 68, 68, 0.5)',
-                                  color: '#f87171',
-                                  fontSize: '11px',
-                                  fontWeight: 600,
-                                  cursor: 'pointer'
-                                }}
-                              >
-                                ✗ Deny (n)
-                              </button>
+                              {(session.agentState?.waitingKind || 'approval') === 'approval' && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    handleApproveTerminal(session.id)
+                                  }}
+                                  title="Send 'y' to approve prompt"
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    padding: '3px 8px',
+                                    borderRadius: '4px',
+                                    backgroundColor: '#10b981',
+                                    border: 'none',
+                                    color: '#fff',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  ✓ Allow (y)
+                                </button>
+                              )}
+                              {session.agentState?.waitingKind !== 'question' && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    handleEnterTerminal(session.id)
+                                  }}
+                                  title="Send Enter (↵) to confirm prompt"
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    padding: '3px 8px',
+                                    borderRadius: '4px',
+                                    backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                                    border: '1px solid rgba(56, 189, 248, 0.5)',
+                                    color: '#38bdf8',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  ↵ Enter
+                                </button>
+                              )}
+                              {(session.agentState?.waitingKind || 'approval') === 'approval' && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    handleDenyTerminal(session.id)
+                                  }}
+                                  title="Send 'n' to reject prompt"
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    padding: '3px 8px',
+                                    borderRadius: '4px',
+                                    backgroundColor: 'rgba(239, 68, 68, 0.25)',
+                                    border: '1px solid rgba(239, 68, 68, 0.5)',
+                                    color: '#f87171',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  ✗ Deny (n)
+                                </button>
+                              )}
                             </div>
                           </div>
                         )}
@@ -1459,6 +1477,49 @@ export default function AgentSidebar({
                 <Plus size={13} /> Add
               </button>
             </div>
+            {(() => {
+              const seenEmails = new Map<string, string[]>()
+              for (const acc of state.aiAccounts) {
+                const info = authStatus[acc.id]
+                const email = info?.email?.trim().toLowerCase()
+                if (info?.state === 'verified' && email && email.includes('@')) {
+                  const k = `${acc.providerId}:${email}`
+                  seenEmails.set(k, [...(seenEmails.get(k) || []), acc.name])
+                }
+              }
+              const clashingEmails = [...seenEmails.entries()]
+                .filter(([, names]) => names.length > 1)
+                .map(([k, names]) => ({
+                  email: k.split(':').slice(1).join(':'),
+                  names
+                }))
+              if (clashingEmails.length === 0) return null
+              return (
+                <div
+                  role="alert"
+                  style={{
+                    margin: '6px 0 8px',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    backgroundColor: 'rgba(255, 183, 77, 0.12)',
+                    border: '1px solid rgba(255, 183, 77, 0.35)',
+                    color: '#ffd599',
+                    fontSize: '11px',
+                    lineHeight: 1.4
+                  }}
+                >
+                  <strong style={{ color: '#ffb74d', display: 'block', marginBottom: '2px' }}>
+                    ⚠ Same CLI account detected
+                  </strong>
+                  {clashingEmails.map((c, idx) => (
+                    <div key={idx}>
+                      {c.names.join(' & ')} are both signed in as <strong>{c.email}</strong>. Run{' '}
+                      <code>/logout</code> then <code>/login</code> in one terminal to switch.
+                    </div>
+                  ))}
+                </div>
+              )
+            })()}
             {state.aiAccounts.length === 0 ? (
               <div className="sidebar-empty">
                 <Globe2 size={22} />
@@ -1473,7 +1534,9 @@ export default function AgentSidebar({
               </div>
             ) : (
               state.aiAccounts.map((account) => {
-                const status = authStatus[account.id] || 'none'
+                const authInfo = authStatus[account.id]
+                const status = authInfo?.state || 'none'
+                const emailLabel = authInfo?.email
                 const command = getProviderCliCommand(account.providerId, account)
                 return (
                   <div key={account.id} className="account-row">
@@ -1484,7 +1547,9 @@ export default function AgentSidebar({
                       <strong>{account.name}</strong>
                       <small className={`account-status status-${status}`}>
                         {status === 'verified'
-                          ? 'CLI signed in'
+                          ? emailLabel && emailLabel.includes('@')
+                            ? emailLabel
+                            : 'CLI signed in'
                           : status === 'profile'
                             ? 'Profile found'
                             : 'Web sign-in available'}

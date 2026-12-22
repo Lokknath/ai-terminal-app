@@ -107,3 +107,83 @@ test('Main security guards and clean public source checks pass', () => {
   )
   assert.equal(commandPalette.includes('window.prompt('), false)
 })
+
+test('api-client handles gzip, redirect chain, followRedirects=false, and cross-origin auth stripping', async () => {
+  const http = await import('node:http')
+  const zlib = await import('node:zlib')
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-api-ud-'))
+  const loaded = await loadTs('src/main/api-client.ts', userDataDir)
+
+  let seenAuthOnTarget = null
+  const targetServer = http.createServer((req, res) => {
+    if (req.url === '/target') {
+      seenAuthOnTarget = req.headers.authorization || req.headers['x-api-key'] || null
+      const payload = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true, method: req.method })))
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' })
+      res.end(payload)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+
+  await new Promise((resolve) => targetServer.listen(0, '127.0.0.1', resolve))
+  const targetPort = targetServer.address().port
+
+  const redirectServer = http.createServer((req, res) => {
+    if (req.url === '/bounce') {
+      res.writeHead(302, { Location: `http://localhost:${targetPort}/target` })
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'image/png' })
+    res.end(Buffer.from([137, 80, 78, 71]))
+  })
+  await new Promise((resolve) => redirectServer.listen(0, '127.0.0.1', resolve))
+  const redirectPort = redirectServer.address().port
+
+  try {
+    loaded.mod.initApiClient()
+    const sendApi = loaded.handlers.get('api-send-request')
+    const fakeEvent = { sender: { id: 1, once: () => {}, off: () => {} } }
+
+    // 1. followRedirects: true strips Authorization/X-API-Key across origins and decompresses gzip
+    const resFollowed = await sendApi(fakeEvent, {
+      id: 'req-1',
+      method: 'GET',
+      url: `http://127.0.0.1:${redirectPort}/bounce`,
+      headers: { Authorization: 'Bearer secret', 'X-API-Key': 'k-secret' },
+      followRedirects: true
+    })
+    assert.equal(resFollowed.status, 200)
+    assert.equal(seenAuthOnTarget, null)
+    assert.equal(resFollowed.redirectChain.length, 1)
+    assert.equal(JSON.parse(resFollowed.body).ok, true)
+
+    // 2. followRedirects: false returns 302 directly without following
+    const resNoFollow = await sendApi(fakeEvent, {
+      id: 'req-2',
+      method: 'GET',
+      url: `http://127.0.0.1:${redirectPort}/bounce`,
+      headers: {},
+      followRedirects: false
+    })
+    assert.equal(resNoFollow.status, 302)
+    assert.equal(resNoFollow.redirectChain, undefined)
+
+    // 3. Binary image returns binaryPreviewDataUrl
+    const resImg = await sendApi(fakeEvent, {
+      id: 'req-3',
+      method: 'GET',
+      url: `http://127.0.0.1:${redirectPort}/img.png`,
+      headers: {}
+    })
+    assert.equal(resImg.status, 200)
+    assert.match(resImg.binaryPreviewDataUrl, /^data:image\/png;base64,/)
+  } finally {
+    targetServer.close()
+    redirectServer.close()
+    loaded.cleanup()
+    fs.rmSync(userDataDir, { recursive: true, force: true })
+  }
+})

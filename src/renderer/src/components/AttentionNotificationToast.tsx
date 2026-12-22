@@ -1,15 +1,51 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { CheckCircle2, ChevronRight, ShieldAlert, ThumbsDown, ThumbsUp, X } from 'lucide-react'
-import { useApp } from '../store/AppContext'
+import { useApp, type WaitingKind } from '../store/AppContext'
+
+function formatToastPrompt(raw: string | undefined, waitingKind: WaitingKind): string {
+  const cleaned = (raw || '')
+    .replace(/[─━═┌┐└┘├┤┬┴┼╭╮╰╯│┃]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned && /[a-zA-Z0-9]/.test(cleaned)) {
+    return cleaned
+  }
+  if (waitingKind === 'selection') return 'Select an option in this terminal to continue'
+  if (waitingKind === 'question') return 'Agent is waiting on your response'
+  return 'An action requires permission to proceed'
+}
 
 export default function AttentionNotificationToast(): JSX.Element | null {
   const { state, dispatch } = useApp()
   const [dismissedMap, setDismissedMap] = useState<Record<string, number>>({})
+  const [isWindowFocused, setIsWindowFocused] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.hasFocus()
+  )
 
-  // Find all terminals waiting for input or newly completed
+  useEffect(() => {
+    const onFocus = (): void => setIsWindowFocused(true)
+    const onBlur = (): void => setIsWindowFocused(false)
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [])
+
+  // Find background or unattended terminals waiting for input or newly completed
   const activeAlerts = state.terminals.filter((t) => {
     const status = t.agentState?.status
     if (status !== 'waiting' && status !== 'done') return false
+    // Suppress overlay if the user is already looking directly at this active foreground pane
+    if (
+      state.mode === 'code' &&
+      isWindowFocused &&
+      state.activeSessionId === t.id &&
+      state.viewMode === 'full'
+    ) {
+      return false
+    }
     const dismissedAt = dismissedMap[t.id]
     if (dismissedAt && (t.agentState?.lastActiveAt || 0) <= dismissedAt) return false
     return true
@@ -26,6 +62,7 @@ export default function AttentionNotificationToast(): JSX.Element | null {
 
   const target = sortedAlerts[0]
   const isWaiting = target.agentState?.status === 'waiting'
+  const waitingKind = target.agentState?.waitingKind || 'approval'
 
   // Determine provider subscription details (strictly match ID before provider fallback)
   const matchedAccount =
@@ -105,11 +142,11 @@ export default function AttentionNotificationToast(): JSX.Element | null {
       aria-live="assertive"
       style={{
         position: 'fixed',
-        top: '56px',
-        right: '20px',
+        bottom: '36px',
+        right: '18px',
         zIndex: 9999,
-        width: '380px',
-        maxWidth: 'calc(100vw - 40px)',
+        width: '360px',
+        maxWidth: 'calc(100vw - 36px)',
         backgroundColor: '#161922',
         border: `1px solid ${isWaiting ? 'rgba(245, 158, 11, 0.45)' : 'rgba(16, 185, 129, 0.4)'}`,
         borderRadius: '10px',
@@ -190,7 +227,7 @@ export default function AttentionNotificationToast(): JSX.Element | null {
         }}
       >
         {isWaiting
-          ? target.agentState?.promptQuestion || 'An action requires permission to proceed'
+          ? formatToastPrompt(target.agentState?.promptQuestion, waitingKind)
           : 'Task execution completed successfully'}
       </div>
 
@@ -220,7 +257,7 @@ export default function AttentionNotificationToast(): JSX.Element | null {
           View terminal <ChevronRight size={13} />
         </button>
 
-        {isWaiting ? (
+        {isWaiting && waitingKind === 'approval' ? (
           <div style={{ display: 'flex', gap: '6px' }}>
             <button
               type="button"

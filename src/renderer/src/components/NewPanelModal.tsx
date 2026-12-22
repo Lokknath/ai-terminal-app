@@ -420,224 +420,58 @@ export default function NewPanelModal({
                       filterMatch('account')
                   )
                   .map((account) => {
-                  const icon =
-                    account.providerId === 'claude'
-                      ? '🧠'
-                      : account.providerId === 'chatgpt'
-                        ? '🤖'
-                        : account.providerId === 'gemini'
-                          ? '💎'
-                          : '🦁'
-                  const cmd = getProviderCliCommand(account.providerId, account)
-                  const accountEnv = getAccountEnv(account)
-                  const profileLabel =
-                    account.cliConfigDir ||
-                    accountEnv.CLAUDE_CONFIG_DIR ||
-                    accountEnv.CODEX_HOME ||
-                    accountEnv.GEMINI_DIR ||
-                    (account.providerId === 'claude'
-                      ? '~/.claude'
-                      : account.providerId === 'chatgpt'
-                        ? '~/.codex'
-                        : account.providerId === 'gemini'
-                          ? '~/.gemini'
-                          : 'Standard shell')
-                  return (
-                    <div
-                      key={`term-acc-${account.id}`}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '12px',
-                        padding: '10px 14px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.03)',
-                        border: '1px solid rgba(255, 255, 255, 0.08)',
-                        borderRadius: '10px',
-                        color: '#eee',
-                        transition: 'all 0.15s'
-                      }}
-                      onMouseOver={(e) => {
-                        e.currentTarget.style.backgroundColor = 'rgba(117, 157, 255, 0.04)'
-                        e.currentTarget.style.borderColor = 'rgba(117, 157, 255, 0.25)'
-                      }}
-                      onMouseOut={(e) => {
-                        e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.03)'
-                        e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.08)'
-                      }}
-                    >
+                    const icon =
+                      account.providerId === 'claude'
+                        ? '🧠'
+                        : account.providerId === 'chatgpt'
+                          ? '🤖'
+                          : account.providerId === 'gemini'
+                            ? '💎'
+                            : '🦁'
+                    const cmd = getProviderCliCommand(account.providerId, account)
+                    const accountEnv = getAccountEnv(account)
+                    const profileLabel =
+                      account.cliConfigDir ||
+                      accountEnv.CLAUDE_CONFIG_DIR ||
+                      accountEnv.CODEX_HOME ||
+                      accountEnv.GEMINI_DIR ||
+                      (account.providerId === 'claude'
+                        ? '~/.claude'
+                        : account.providerId === 'chatgpt'
+                          ? '~/.codex'
+                          : account.providerId === 'gemini'
+                            ? '~/.gemini'
+                            : 'Standard shell')
+                    return (
                       <div
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`Open shell with ${account.name} profile`}
-                        onClick={() => {
-                          onNewTerminal(
-                            '~',
-                            `${account.name} (Shell)`,
-                            undefined,
-                            account.providerId,
-                            account.id,
-                            accountEnv
-                          )
-                          onClose()
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter' || event.key === ' ') {
-                            event.preventDefault()
-                            event.currentTarget.click()
-                          }
-                        }}
+                        key={`term-acc-${account.id}`}
                         style={{
                           display: 'flex',
                           alignItems: 'center',
+                          justifyContent: 'space-between',
+                          // Launch buttons wrap below the name instead of crushing it.
+                          flexWrap: 'wrap',
                           gap: '12px',
-                          flex: 1,
-                          cursor: 'pointer',
-                          overflow: 'hidden'
+                          padding: '10px 14px',
+                          backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                          border: '1px solid rgba(255, 255, 255, 0.08)',
+                          borderRadius: '10px',
+                          color: '#eee',
+                          transition: 'all 0.15s'
                         }}
-                        title={`Open shell with ${account.name} profile`}
+                        onMouseOver={(e) => {
+                          e.currentTarget.style.backgroundColor = 'rgba(117, 157, 255, 0.04)'
+                          e.currentTarget.style.borderColor = 'rgba(117, 157, 255, 0.25)'
+                        }}
+                        onMouseOut={(e) => {
+                          e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.03)'
+                          e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.08)'
+                        }}
                       >
                         <div
-                          style={{
-                            padding: '8px',
-                            borderRadius: '8px',
-                            backgroundColor: 'rgba(117, 157, 255, 0.12)',
-                            display: 'flex',
-                            fontSize: '15px'
-                          }}
-                        >
-                          {icon}
-                        </div>
-                        <div style={{ flex: 1, overflow: 'hidden' }}>
-                          <div
-                            style={{
-                              fontSize: '13px',
-                              fontWeight: 600,
-                              color: '#fff',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '6px'
-                            }}
-                          >
-                            <span>{account.name}</span>
-                            {account.isDefault && (
-                              <span
-                                style={{
-                                  fontSize: '10px',
-                                  color: '#ffc107',
-                                  backgroundColor: 'rgba(255, 193, 7, 0.15)',
-                                  padding: '1px 4px',
-                                  borderRadius: '3px'
-                                }}
-                              >
-                                ★ Default
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: '#888',
-                              marginTop: '2px',
-                              textOverflow: 'ellipsis',
-                              overflow: 'hidden',
-                              whiteSpace: 'nowrap'
-                            }}
-                          >
-                            Profile: {profileLabel}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                        {cmd && (
-                          <>
-                            <button
-                              onClick={() => {
-                                onNewTerminal(
-                                  '~',
-                                  `${account.name} (${cmd})`,
-                                  cmd,
-                                  account.providerId,
-                                  account.id,
-                                  accountEnv
-                                )
-                                onClose()
-                              }}
-                              title={`Launch ${cmd} agent in home directory with ${account.name} profile`}
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                padding: '5px 9px',
-                                backgroundColor: 'rgba(117, 157, 255, 0.12)',
-                                border: '1px solid rgba(117, 157, 255, 0.35)',
-                                borderRadius: '6px',
-                                color: '#8baeff',
-                                fontSize: '12px',
-                                fontWeight: 600,
-                                cursor: 'pointer',
-                                transition: 'all 0.12s'
-                              }}
-                              onMouseOver={(e) => {
-                                e.currentTarget.style.backgroundColor = 'rgba(117, 157, 255, 0.22)'
-                                e.currentTarget.style.borderColor = '#8baeff'
-                              }}
-                              onMouseOut={(e) => {
-                                e.currentTarget.style.backgroundColor = 'rgba(117, 157, 255, 0.12)'
-                                e.currentTarget.style.borderColor = 'rgba(117, 157, 255, 0.35)'
-                              }}
-                            >
-                              <Sparkles size={11} /> {cmd} ▶
-                            </button>
-
-                            <button
-                              onClick={() => {
-                                onOpenFolderPicker(
-                                  `Select Working Directory for ${account.name} (${cmd})`,
-                                  (folder) => {
-                                    onNewTerminal(
-                                      folder,
-                                      `${account.name} (${cmd})`,
-                                      cmd,
-                                      account.providerId,
-                                      account.id,
-                                      accountEnv
-                                    )
-                                  }
-                                )
-                                onClose()
-                              }}
-                              title={`Launch ${cmd} agent in a specific workspace folder with ${account.name} profile`}
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                padding: '5px 8px',
-                                backgroundColor: 'rgba(229, 192, 123, 0.12)',
-                                border: '1px solid rgba(229, 192, 123, 0.35)',
-                                borderRadius: '6px',
-                                color: '#e5c07b',
-                                fontSize: '12px',
-                                fontWeight: 600,
-                                cursor: 'pointer',
-                                transition: 'all 0.12s'
-                              }}
-                              onMouseOver={(e) => {
-                                e.currentTarget.style.backgroundColor = 'rgba(229, 192, 123, 0.22)'
-                                e.currentTarget.style.borderColor = '#e5c07b'
-                              }}
-                              onMouseOut={(e) => {
-                                e.currentTarget.style.backgroundColor = 'rgba(229, 192, 123, 0.12)'
-                                e.currentTarget.style.borderColor = 'rgba(229, 192, 123, 0.35)'
-                              }}
-                            >
-                              <FolderOpen size={11} /> In Folder
-                            </button>
-                          </>
-                        )}
-
-                        <button
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`Open shell with ${account.name} profile`}
                           onClick={() => {
                             onNewTerminal(
                               '~',
@@ -649,36 +483,208 @@ export default function NewPanelModal({
                             )
                             onClose()
                           }}
-                          title={`Open clean interactive shell in ${account.name} profile`}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault()
+                              event.currentTarget.click()
+                            }
+                          }}
                           style={{
                             display: 'flex',
                             alignItems: 'center',
-                            gap: '4px',
-                            padding: '5px 9px',
-                            backgroundColor: 'rgba(76, 175, 80, 0.12)',
-                            border: '1px solid rgba(76, 175, 80, 0.3)',
-                            borderRadius: '6px',
-                            color: '#81c784',
-                            fontSize: '12px',
-                            fontWeight: 600,
+                            gap: '12px',
+                            flex: '1 1 180px',
                             cursor: 'pointer',
-                            transition: 'all 0.12s'
+                            overflow: 'hidden'
                           }}
-                          onMouseOver={(e) => {
-                            e.currentTarget.style.backgroundColor = 'rgba(76, 175, 80, 0.22)'
-                            e.currentTarget.style.borderColor = '#81c784'
-                          }}
-                          onMouseOut={(e) => {
-                            e.currentTarget.style.backgroundColor = 'rgba(76, 175, 80, 0.12)'
-                            e.currentTarget.style.borderColor = 'rgba(76, 175, 80, 0.3)'
-                          }}
+                          title={`Open shell with ${account.name} profile`}
                         >
-                          <Terminal size={11} /> Shell
-                        </button>
+                          <div
+                            style={{
+                              padding: '8px',
+                              borderRadius: '8px',
+                              backgroundColor: 'rgba(117, 157, 255, 0.12)',
+                              display: 'flex',
+                              fontSize: '15px'
+                            }}
+                          >
+                            {icon}
+                          </div>
+                          <div style={{ flex: 1, overflow: 'hidden' }}>
+                            <div
+                              style={{
+                                fontSize: '13px',
+                                fontWeight: 600,
+                                color: '#fff',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '6px'
+                              }}
+                            >
+                              <span>{account.name}</span>
+                              {account.isDefault && (
+                                <span
+                                  style={{
+                                    fontSize: '10px',
+                                    color: '#ffc107',
+                                    backgroundColor: 'rgba(255, 193, 7, 0.15)',
+                                    padding: '1px 4px',
+                                    borderRadius: '3px'
+                                  }}
+                                >
+                                  ★ Default
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                color: '#888',
+                                marginTop: '2px',
+                                textOverflow: 'ellipsis',
+                                overflow: 'hidden',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              Profile: {profileLabel}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                          {cmd && (
+                            <>
+                              <button
+                                onClick={() => {
+                                  onNewTerminal(
+                                    '~',
+                                    `${account.name} (${cmd})`,
+                                    cmd,
+                                    account.providerId,
+                                    account.id,
+                                    accountEnv
+                                  )
+                                  onClose()
+                                }}
+                                title={`Launch ${cmd} agent in home directory with ${account.name} profile`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  padding: '5px 9px',
+                                  backgroundColor: 'rgba(117, 157, 255, 0.12)',
+                                  border: '1px solid rgba(117, 157, 255, 0.35)',
+                                  borderRadius: '6px',
+                                  color: '#8baeff',
+                                  fontSize: '12px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  transition: 'all 0.12s'
+                                }}
+                                onMouseOver={(e) => {
+                                  e.currentTarget.style.backgroundColor =
+                                    'rgba(117, 157, 255, 0.22)'
+                                  e.currentTarget.style.borderColor = '#8baeff'
+                                }}
+                                onMouseOut={(e) => {
+                                  e.currentTarget.style.backgroundColor =
+                                    'rgba(117, 157, 255, 0.12)'
+                                  e.currentTarget.style.borderColor = 'rgba(117, 157, 255, 0.35)'
+                                }}
+                              >
+                                <Sparkles size={11} /> {cmd} ▶
+                              </button>
+
+                              <button
+                                onClick={() => {
+                                  onOpenFolderPicker(
+                                    `Select Working Directory for ${account.name} (${cmd})`,
+                                    (folder) => {
+                                      onNewTerminal(
+                                        folder,
+                                        `${account.name} (${cmd})`,
+                                        cmd,
+                                        account.providerId,
+                                        account.id,
+                                        accountEnv
+                                      )
+                                    }
+                                  )
+                                  onClose()
+                                }}
+                                title={`Launch ${cmd} agent in a specific workspace folder with ${account.name} profile`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  padding: '5px 8px',
+                                  backgroundColor: 'rgba(229, 192, 123, 0.12)',
+                                  border: '1px solid rgba(229, 192, 123, 0.35)',
+                                  borderRadius: '6px',
+                                  color: '#e5c07b',
+                                  fontSize: '12px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  transition: 'all 0.12s'
+                                }}
+                                onMouseOver={(e) => {
+                                  e.currentTarget.style.backgroundColor =
+                                    'rgba(229, 192, 123, 0.22)'
+                                  e.currentTarget.style.borderColor = '#e5c07b'
+                                }}
+                                onMouseOut={(e) => {
+                                  e.currentTarget.style.backgroundColor =
+                                    'rgba(229, 192, 123, 0.12)'
+                                  e.currentTarget.style.borderColor = 'rgba(229, 192, 123, 0.35)'
+                                }}
+                              >
+                                <FolderOpen size={11} /> In Folder
+                              </button>
+                            </>
+                          )}
+
+                          <button
+                            onClick={() => {
+                              onNewTerminal(
+                                '~',
+                                `${account.name} (Shell)`,
+                                undefined,
+                                account.providerId,
+                                account.id,
+                                accountEnv
+                              )
+                              onClose()
+                            }}
+                            title={`Open clean interactive shell in ${account.name} profile`}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '5px 9px',
+                              backgroundColor: 'rgba(76, 175, 80, 0.12)',
+                              border: '1px solid rgba(76, 175, 80, 0.3)',
+                              borderRadius: '6px',
+                              color: '#81c784',
+                              fontSize: '12px',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              transition: 'all 0.12s'
+                            }}
+                            onMouseOver={(e) => {
+                              e.currentTarget.style.backgroundColor = 'rgba(76, 175, 80, 0.22)'
+                              e.currentTarget.style.borderColor = '#81c784'
+                            }}
+                            onMouseOut={(e) => {
+                              e.currentTarget.style.backgroundColor = 'rgba(76, 175, 80, 0.12)'
+                              e.currentTarget.style.borderColor = 'rgba(76, 175, 80, 0.3)'
+                            }}
+                          >
+                            <Terminal size={11} /> Shell
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )
-                })}
+                    )
+                  })}
               </div>
             </div>
           )}
@@ -810,104 +816,104 @@ export default function NewPanelModal({
                           onNewWebChat(account.url, account.name, account.partition, account.id)
                           onClose()
                         }}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '12px',
-                        padding: '10px 14px',
-                        backgroundColor:
-                          account.url.includes('brave') ||
-                          account.name.toLowerCase().includes('brave')
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '12px',
+                          padding: '10px 14px',
+                          backgroundColor:
+                            account.url.includes('brave') ||
+                            account.name.toLowerCase().includes('brave')
+                              ? 'rgba(255, 87, 34, 0.06)'
+                              : 'rgba(255, 255, 255, 0.03)',
+                          border:
+                            account.url.includes('brave') ||
+                            account.name.toLowerCase().includes('brave')
+                              ? '1px solid rgba(255, 87, 34, 0.3)'
+                              : '1px solid rgba(255, 255, 255, 0.08)',
+                          borderRadius: '10px',
+                          color: '#eee',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          transition: 'all 0.15s'
+                        }}
+                        onMouseOver={(e) => {
+                          e.currentTarget.style.backgroundColor = account.url.includes('brave')
+                            ? 'rgba(255, 87, 34, 0.15)'
+                            : 'rgba(255, 255, 255, 0.08)'
+                          e.currentTarget.style.borderColor = account.url.includes('brave')
+                            ? '#ff7043'
+                            : 'rgba(117, 157, 255, 0.35)'
+                          e.currentTarget.style.transform = 'translateY(-1px)'
+                        }}
+                        onMouseOut={(e) => {
+                          e.currentTarget.style.backgroundColor = account.url.includes('brave')
                             ? 'rgba(255, 87, 34, 0.06)'
-                            : 'rgba(255, 255, 255, 0.03)',
-                        border:
-                          account.url.includes('brave') ||
-                          account.name.toLowerCase().includes('brave')
-                            ? '1px solid rgba(255, 87, 34, 0.3)'
-                            : '1px solid rgba(255, 255, 255, 0.08)',
-                        borderRadius: '10px',
-                        color: '#eee',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                        transition: 'all 0.15s'
-                      }}
-                      onMouseOver={(e) => {
-                        e.currentTarget.style.backgroundColor = account.url.includes('brave')
-                          ? 'rgba(255, 87, 34, 0.15)'
-                          : 'rgba(255, 255, 255, 0.08)'
-                        e.currentTarget.style.borderColor = account.url.includes('brave')
-                          ? '#ff7043'
-                          : 'rgba(117, 157, 255, 0.35)'
-                        e.currentTarget.style.transform = 'translateY(-1px)'
-                      }}
-                      onMouseOut={(e) => {
-                        e.currentTarget.style.backgroundColor = account.url.includes('brave')
-                          ? 'rgba(255, 87, 34, 0.06)'
-                          : 'rgba(255, 255, 255, 0.03)'
-                        e.currentTarget.style.borderColor = account.url.includes('brave')
-                          ? 'rgba(255, 87, 34, 0.3)'
-                          : 'rgba(255, 255, 255, 0.08)'
-                        e.currentTarget.style.transform = 'none'
-                      }}
-                    >
-                      <div
-                        className="new-panel-provider-icon"
-                        data-provider={account.providerId}
-                        aria-hidden="true"
+                            : 'rgba(255, 255, 255, 0.03)'
+                          e.currentTarget.style.borderColor = account.url.includes('brave')
+                            ? 'rgba(255, 87, 34, 0.3)'
+                            : 'rgba(255, 255, 255, 0.08)'
+                          e.currentTarget.style.transform = 'none'
+                        }}
                       >
-                        {account.name.slice(0, 1).toUpperCase()}
-                      </div>
-                      <div style={{ flex: 1, overflow: 'hidden' }}>
                         <div
-                          style={{
-                            fontSize: '13px',
-                            fontWeight: 600,
-                            color: '#fff',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between'
-                          }}
+                          className="new-panel-provider-icon"
+                          data-provider={account.providerId}
+                          aria-hidden="true"
                         >
-                          <span
+                          {account.name.slice(0, 1).toUpperCase()}
+                        </div>
+                        <div style={{ flex: 1, overflow: 'hidden' }}>
+                          <div
                             style={{
+                              fontSize: '13px',
+                              fontWeight: 600,
+                              color: '#fff',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between'
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              {account.name}
+                            </span>
+                            {account.isDefault && (
+                              <span
+                                style={{
+                                  fontSize: '10px',
+                                  color: '#ffc107',
+                                  backgroundColor: 'rgba(255, 193, 7, 0.15)',
+                                  padding: '1px 4px',
+                                  borderRadius: '3px'
+                                }}
+                              >
+                                ★ Default
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: '12px',
+                              color: '#888',
+                              marginTop: '2px',
+                              fontFamily: 'monospace',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap'
                             }}
                           >
-                            {account.name}
-                          </span>
-                          {account.isDefault && (
-                            <span
-                              style={{
-                                fontSize: '10px',
-                                color: '#ffc107',
-                                backgroundColor: 'rgba(255, 193, 7, 0.15)',
-                                padding: '1px 4px',
-                                borderRadius: '3px'
-                              }}
-                            >
-                              ★ Default
-                            </span>
-                          )}
+                            {account.url}
+                          </div>
                         </div>
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            color: '#888',
-                            marginTop: '2px',
-                            fontFamily: 'monospace',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap'
-                          }}
-                        >
-                          {account.url}
-                        </div>
-                      </div>
-                    </button>
-                  )
-                })}
+                      </button>
+                    )
+                  })}
               </div>
             </div>
           )}
