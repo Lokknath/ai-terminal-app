@@ -130,7 +130,7 @@ Built with **Electron 44**, **React 19**, **TypeScript 5.9**, **xterm.js 5.3**, 
 Nexus is tested on **macOS (Apple Silicon)**. Windows and Linux builds are not tested.
 
 ### Prerequisites
-- **Node.js** 20.9 or newer (see `.nvmrc`) and npm
+- **Node.js** 22 LTS recommended (see `.nvmrc`); 20.9 also works, with engine warnings
 - **Xcode Command Line Tools**: `xcode-select --install`
 - The agent CLIs you want to use (`claude`, `codex`, `gemini`), installed and signed in by you
 
