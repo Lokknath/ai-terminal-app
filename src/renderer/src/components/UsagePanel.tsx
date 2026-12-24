@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, Clock3, RefreshCw, Save, X, Activity, CircleAlert } from 'lucide-react'
 import { useApp } from '../store/AppContext'
 import type { AccountUsage, AIAccount } from '../types'
+import { formatLocalDateTime } from '../utils/format-date'
 
 interface UsagePanelProps {
   onOpenAccount?: (account: { url: string; name: string; partition: string }) => void
@@ -63,13 +64,6 @@ function relativeTime(timestamp: number, now: number): string {
   const hours = Math.round(minutes / 60)
   if (hours < 48) return `${hours}h ${timestamp > now ? 'from now' : 'ago'}`
   return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(timestamp)
-}
-
-function formatLocalDateTime(timestamp: number, dateOnly = false): string {
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: 'medium',
-    ...(dateOnly ? {} : { timeStyle: 'short' as const, timeZoneName: 'short' as const })
-  }).format(timestamp)
 }
 
 function resetLabel(timestamp: number | undefined, now: number): string {

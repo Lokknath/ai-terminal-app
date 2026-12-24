@@ -27,7 +27,7 @@ export function sanitizeRateLimitMessage(rawText: string, maxLength = 220): stri
         .replace(/\x1B(?:\[[\d;?]*|\][^\x07]*)?$/g, '')
         .replace(/^(?:\[\??\d+(?:;\d+)*|\d+(?:;\d+)*)m\s*/g, '')
         // Normalize spacing between warning glyphs and following words
-        .replace(/([⚠⛔🚫⏱])(?=\S)/g, '$1 ')
+        .replace(/([⚠⛔🚫⏱])(?=\S)/gu, '$1 ')
         .replace(/[─━═┌┐└┘├┤┬┴┼╭╮╰╯│┃]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()

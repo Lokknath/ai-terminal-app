@@ -910,6 +910,10 @@ html.macos .app-header {
 .workspace-pane .xterm {
   padding: 4px;
 }
+/* xterm paints this black around the padding; match the terminal theme. */
+.workspace-pane .xterm .xterm-viewport {
+  background-color: #101114 !important;
+}
 .react-grid-placeholder {
   background: rgba(117, 157, 255, 0.14) !important;
   border-color: var(--nexus-accent) !important;

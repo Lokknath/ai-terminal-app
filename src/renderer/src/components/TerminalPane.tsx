@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { Terminal } from 'xterm'
+import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import 'xterm/css/xterm.css'
+import '@xterm/xterm/css/xterm.css'
 import { getProvider } from '../store/providers'
 import { useApp, type AgentStatus } from '../store/AppContext'
 import {
@@ -235,15 +235,17 @@ export default function TerminalPane({
     return saved ? Math.max(10, Math.min(28, parseFloat(saved))) : 14
   })
   const terminalFontSizeRef = useRef<number>(terminalFontSize)
-  terminalFontSizeRef.current = terminalFontSize
   const [workingElapsedSec, setWorkingElapsedSec] = useState(0)
   const workingStartedAtRef = useRef<number | null>(null)
   const stdoutBufferRef = useRef<string>('')
   const isPtyExitedRef = useRef<boolean>(false)
   const rateLimitPausedRef = useRef(rateLimitPaused)
-  rateLimitPausedRef.current = rateLimitPaused
   const waitResumeStateRef = useRef(waitResumeState)
-  waitResumeStateRef.current = waitResumeState
+  useLayoutEffect(() => {
+    terminalFontSizeRef.current = terminalFontSize
+    rateLimitPausedRef.current = rateLimitPaused
+    waitResumeStateRef.current = waitResumeState
+  })
   const dismissedRateLimitFingerprintRef = useRef<string>('')
   const autoResumeVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const autoResumeAttemptRef = useRef<{
@@ -870,7 +872,7 @@ export default function TerminalPane({
       }
 
       const term = termInstanceRef.current
-      const inBracketedPaste = (term as unknown as { _core?: { _inputHandler?: { _parseBuffer?: unknown }; modes?: { bracketedPasteMode?: boolean } } })?._core?.modes?.bracketedPasteMode ?? true
+      const inBracketedPaste = term?.modes.bracketedPasteMode ?? false
       const { payload, followWithEnter } = formatTerminalPastePayload(text, {
         andSubmit,
         bracketedPasteMode: inBracketedPaste
@@ -1173,7 +1175,7 @@ export default function TerminalPane({
       const text = e.clipboardData?.getData('text/plain')
       if (text && text.trim()) {
         // Use bracketed paste mode when available to prevent premature line submission
-        const inBracketedPaste = (term as unknown as { _core?: { modes?: { bracketedPasteMode?: boolean } } })?._core?.modes?.bracketedPasteMode ?? true
+        const inBracketedPaste = term.modes.bracketedPasteMode
         const { payload, followWithEnter } = formatTerminalPastePayload(text, {
           andSubmit: false,
           bracketedPasteMode: inBracketedPaste
@@ -1680,10 +1682,12 @@ export default function TerminalPane({
       const iv = setInterval(() => {
         setWorkingElapsedSec(Math.floor((Date.now() - (workingStartedAtRef.current ?? Date.now())) / 1000))
       }, 1000)
-      return () => clearInterval(iv)
+      return () => {
+        clearInterval(iv)
+        setWorkingElapsedSec(0)
+      }
     } else {
       workingStartedAtRef.current = null
-      setWorkingElapsedSec(0)
       return undefined
     }
   }, [effectiveAgentStatus])

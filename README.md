@@ -30,7 +30,7 @@
 
 **Nexus** is an autonomous AI agent command center, terminal multiplexer, and API studio engineered for developers orchestrating multi-agent swarms (**Google Gemini**, **Anthropic Claude Code**, **OpenAI Codex**, and **Ollama**) alongside web research and backend microservices.
 
-Built with **Electron 44**, **React 19**, **TypeScript 5.9**, **xterm.js 5.3**, and **node-pty 1.1**, Nexus gives developers complete control over concurrent autonomous coding agents with hardware-encrypted credential isolation, cross-terminal buffer piping, real-time attention alerts, 1-click approvals, dynamic font scaling, zero-drift developer stopwatch, and system sleep prevention.
+Built with **Electron 44**, **React 19**, **TypeScript 5.9**, **xterm.js 5.3**, and **node-pty 1.1**, Nexus gives developers complete control over concurrent autonomous coding agents with per-account credential isolation, cross-terminal buffer piping, real-time attention alerts, 1-click approvals, dynamic font scaling, zero-drift developer stopwatch, and system sleep prevention.
 
 ---
 
@@ -127,38 +127,42 @@ Built with **Electron 44**, **React 19**, **TypeScript 5.9**, **xterm.js 5.3**, 
 
 ## 🚀 Quickstart & Installation
 
-### Prerequisites
-- **Node.js**: v18.0.0 or higher (v20+ recommended)
-- **npm**: v9.0.0 or higher
-- **C/C++ Build Tools**: Required for `node-pty` native compilation:
-  - **macOS**: `xcode-select --install`
-  - **Linux**: `sudo apt install build-essential python3`
-  - **Windows**: Visual Studio C++ Build Tools
+Nexus is tested on **macOS (Apple Silicon)**. Windows and Linux builds are not tested.
 
-### Installation & Development
+### Prerequisites
+- **Node.js** 20.9 or newer (see `.nvmrc`) and npm
+- **Xcode Command Line Tools**: `xcode-select --install`
+- The agent CLIs you want to use (`claude`, `codex`, `gemini`), installed and signed in by you
+
+### Install the app
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Lokknath/ai-terminal-app.git
 cd ai-terminal-app
-
-# 2. Install dependencies
 npm install
-
-# 3. Launch in development mode with HMR
-npm run dev
-```
-
-### Packaging Desktop Binaries
-```bash
-# Package for macOS (.dmg, .zip)
 npm run build:mac
-
-# Directly deploy to local macOS /Applications
-npm run deploy:mac
-
-# Package for Linux (.AppImage, .deb)
-npm run build:linux
 ```
+
+`build:mac` builds the app, signs it locally (ad-hoc), quits a running copy and **replaces**
+`/Applications/ai-terminal-app.app`.
+
+### Develop
+```bash
+npm run dev        # development mode with HMR
+npm test           # unit tests
+npm run lint
+```
+
+### Distributing a binary
+`npm run build:mac:dist` creates a `.dmg`. It is **not signed with an Apple Developer ID or
+notarized**, so macOS Gatekeeper blocks it on other people's Macs. Until it is, share the source
+and let users build it as above.
+
+### Where your data goes
+- Each extra account gets its own CLI profile folder in your home directory (`~/.claude-<id>`,
+  `~/.codex-<id>`, `~/.gemini-<id>`) and its own browser session.
+- Account environment variables and API Studio data are encrypted with macOS Keychain-backed
+  storage. Notes and layouts are stored unencrypted.
+- Deleting an account removes its login files. Logins a CLI keeps in the macOS Keychain stay there.
 
 ---
 

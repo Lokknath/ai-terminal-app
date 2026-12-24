@@ -767,8 +767,6 @@ app.whenReady().then(() => {
     optimizer.watchWindowShortcuts(window)
   })
 
-  // IPC test
-  ipcMain.on('ping', () => console.log('pong'))
   ipcMain.handle('open-external-url', (_e, url: unknown) =>
     typeof url === 'string' ? openSafeExternal(url) : false
   )

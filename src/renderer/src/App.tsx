@@ -1712,8 +1712,11 @@ function AppShell(): JSX.Element {
   // Fill the gap left by closed or docked panes and place new ones, without
   // disturbing sizes the user already chose.
   const visibleKey = visiblePanes.map((p) => p.id).join('|')
+  // The React Compiler is not part of this build; visibleKey keeps the memo stable.
+  // eslint-disable-next-line react-hooks/preserve-manual-memoization
   const gridItems = useMemo(
     () => reconcileLayout(layouts.lg || [], visibleKey ? visibleKey.split('|') : []),
+    // eslint-disable-next-line react-hooks/preserve-manual-memoization
     [layouts, visibleKey]
   )
   const responsiveLayouts = useMemo(

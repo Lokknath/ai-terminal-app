@@ -983,7 +983,7 @@ export default function SettingsModal({
                       <input
                         value={newDisplayName}
                         onChange={(e) => setNewDisplayName(e.target.value)}
-                        placeholder="e.g. Loknath Surabhi"
+                        placeholder="e.g. Jane Doe"
                         style={{
                           width: '100%',
                           padding: '8px 10px',

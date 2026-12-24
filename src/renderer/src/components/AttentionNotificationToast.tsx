@@ -15,6 +15,9 @@ function formatToastPrompt(raw: string | undefined, waitingKind: WaitingKind): s
   return 'An action requires permission to proceed'
 }
 
+// Read the clock from event handlers only.
+const timestamp = (): number => Date.now()
+
 export default function AttentionNotificationToast(): JSX.Element | null {
   const { state, dispatch } = useApp()
   const [dismissedMap, setDismissedMap] = useState<Record<string, number>>({})
@@ -90,11 +93,11 @@ export default function AttentionNotificationToast(): JSX.Element | null {
       id: target.id,
       agentState: {
         status: 'working',
-        lastActiveAt: Date.now(),
+        lastActiveAt: timestamp(),
         promptQuestion: undefined
       }
     })
-    setDismissedMap((prev) => ({ ...prev, [target.id]: Date.now() }))
+    setDismissedMap((prev) => ({ ...prev, [target.id]: timestamp() }))
   }
 
   const handleEnter = (): void => {
@@ -104,11 +107,11 @@ export default function AttentionNotificationToast(): JSX.Element | null {
       id: target.id,
       agentState: {
         status: 'working',
-        lastActiveAt: Date.now(),
+        lastActiveAt: timestamp(),
         promptQuestion: undefined
       }
     })
-    setDismissedMap((prev) => ({ ...prev, [target.id]: Date.now() }))
+    setDismissedMap((prev) => ({ ...prev, [target.id]: timestamp() }))
   }
 
   const handleDeny = (): void => {
@@ -118,11 +121,11 @@ export default function AttentionNotificationToast(): JSX.Element | null {
       id: target.id,
       agentState: {
         status: 'idle',
-        lastActiveAt: Date.now(),
+        lastActiveAt: timestamp(),
         promptQuestion: undefined
       }
     })
-    setDismissedMap((prev) => ({ ...prev, [target.id]: Date.now() }))
+    setDismissedMap((prev) => ({ ...prev, [target.id]: timestamp() }))
   }
 
   const handleJump = (): void => {
@@ -133,7 +136,7 @@ export default function AttentionNotificationToast(): JSX.Element | null {
   }
 
   const handleDismiss = (): void => {
-    setDismissedMap((prev) => ({ ...prev, [target.id]: Date.now() }))
+    setDismissedMap((prev) => ({ ...prev, [target.id]: timestamp() }))
   }
 
   return (
